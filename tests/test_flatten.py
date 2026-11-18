@@ -138,6 +138,29 @@ class TestFlatten:
         assert isinstance(data, dict)
         assert "nonexistent" not in data
 
+    def test_flatten_optional_without_relationships(self):
+        # The billing resource has no relationships at all (e.g. restricted by fields[...])
+        body = {
+            "data": {
+                "type": "order",
+                "id": "1",
+                "attributes": {},
+                "relationships": {"billing": {"data": {"type": "billing", "id": "2"}}},
+            },
+            "included": [{"type": "billing", "id": "2", "attributes": {"email": "a@b.c"}}],
+        }
+        toplevel = TopLevel.model_validate(body)
+        data = flatten_resource(toplevel.data, toplevel=toplevel, pattern="billing.default_billing?")
+        assert data["billing"]["email"] == "a@b.c"
+        assert "default_billing" not in data["billing"]
+
+        data = flatten_resource(toplevel.data, toplevel=toplevel, pattern="billing.default_billing?|other?")
+        assert data["billing"]["email"] == "a@b.c"
+
+        with pytest.raises(AttributeError) as exc_info:
+            flatten_resource(toplevel.data, toplevel=toplevel, pattern="billing.default_billing")
+        assert "Relationship default_billing not found in resource" in str(exc_info.value)
+
 
 class Author(JsonApiBaseModel):
     jsonapi_type: t.ClassVar[str] = "author"

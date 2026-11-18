@@ -554,9 +554,6 @@ def _flatten_resource(
 def _add_flatten_relationship(
     toplevel: TopLevel | SingleBodyModel | MultiBodyModel, res: Resource, flatten: dict, relationship: str
 ):
-    if not res.relationships:
-        raise AttributeError(f"No relationship in resource {res}")
-
     # Handle multiple relationships (| separated)
     if "|" in relationship:
         for key in relationship.split("|"):
@@ -568,13 +565,14 @@ def _add_flatten_relationship(
     if optional:
         relationship = relationship[:-1]
 
-    # Check if relationship exists and process
-    if relationship not in res.relationships:
+    # A resource without relationships (e.g. restricted by fields[...]) has none of them
+    relationships = res.relationships or {}
+    if relationship not in relationships:
         if not optional:
             raise AttributeError(f"Relationship {relationship} not found in resource {res}")
         return
 
-    rel = res.relationships[relationship]
+    rel = relationships[relationship]
     if not rel.has_data and optional:
         return
     _relationship_data(rel, relationship)

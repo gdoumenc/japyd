@@ -3,7 +3,7 @@ from fastapi import FastAPI
 from japyd import JsonApiQueryModel, SingleBodyModel, TopLevel, UnprocessableEntityError
 from japyd.fastapi import JsonApiApp, JsonApiQuery
 
-from .models import ITEMS, Author, LinkedAuthor, book, item, order
+from .models import ITEMS, Author, Example, ExampleBodyModel, LinkedAuthor, book, item, match_example, order, parsed
 
 app = FastAPI()
 jsonapi = JsonApiApp(app)
@@ -88,6 +88,32 @@ def not_found():
 @app.get("/json")
 def get_json():
     return {"data": None}
+
+
+@app.get("/query")
+def get_query(query: JsonApiQuery):
+    return parsed(query)
+
+
+@app.get("/examples")
+def get_example(query: JsonApiQuery):
+    return match_example(Example(), query)
+
+
+@app.post("/examples")
+def post_example(body: ExampleBodyModel, query: JsonApiQuery):
+    return match_example(body.data or Example(), query)
+
+
+@app.get("/pagination")
+def get_pagination():
+    # Built in the view, the query model gets the pagination from the request
+    return {"size": JsonApiQueryModel().pagination.size}
+
+
+@app.get("/plain")
+def get_plain():
+    return "error", 405
 
 
 def expose_errors(value: bool) -> None:

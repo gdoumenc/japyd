@@ -4,7 +4,7 @@ from flask_pydantic import validate
 from japyd import JsonApiQueryModel, SingleBodyModel, TopLevel, UnprocessableEntityError
 from japyd.flask import JsonApiApp
 
-from .models import ITEMS, Author, LinkedAuthor, book, item, order
+from .models import ITEMS, Author, Example, ExampleBodyModel, LinkedAuthor, book, item, match_example, order, parsed
 
 app = Flask(__name__)
 jsonapi = JsonApiApp(app)
@@ -101,6 +101,35 @@ def not_found():
 @app.get("/json")
 def get_json():
     return {"data": None}
+
+
+@app.get("/query")
+@validate(exclude_none=True)
+def get_query(query: JsonApiQueryModel):
+    return parsed(query)
+
+
+@app.get("/examples")
+@validate(exclude_none=True)
+def get_example(query: JsonApiQueryModel):
+    return match_example(Example(), query)
+
+
+@app.post("/examples")
+@validate(exclude_none=True)
+def post_example(body: ExampleBodyModel, query: JsonApiQueryModel):
+    return match_example(body.data or Example(), query)
+
+
+@app.get("/pagination")
+def get_pagination():
+    # Built in the view, the query model gets the pagination from the request
+    return {"size": JsonApiQueryModel().pagination.size}
+
+
+@app.get("/plain")
+def get_plain():
+    return "error", 405
 
 
 def expose_errors(value: bool) -> None:

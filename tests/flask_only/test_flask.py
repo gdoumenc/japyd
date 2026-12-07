@@ -1,43 +1,49 @@
+import typing as t
 import warnings
 
 import pytest
 from flask import Flask
 from flask_pydantic import validate
 
-from japyd import JsonApiQueryModel, ResourceTypeError
+from japyd import JsonApiBaseModel, JsonApiQueryModel, ResourceTypeError
 from japyd.flask import JsonApiApp
+
+
+class Product(JsonApiBaseModel):
+    jsonapi_type: t.ClassVar[str] = "product"
+    id: str
+    price: float
+
+
+class Order(JsonApiBaseModel):
+    jsonapi_type: t.ClassVar[str] = "order"
+    id: str
+    products: list[Product]
+
 
 app = Flask(__name__)
 JsonApiApp(app)
 
 
-@app.route("/error")
-@validate(exclude_none=True)
-def get_error():
-    return "error", 405
+def test_without_extension():
+    # flask-pydantic alone serializes the toplevel, without the JSON:API errors and content type
+    bare = Flask(__name__)
+
+    @bare.get("/orders/<order_id>")
+    @validate(exclude_none=True)
+    def get_order(order_id: str, query: JsonApiQueryModel):
+        return query.one(Order(id=order_id, products=[Product(id="1", price=100.0)]))
+
+    response = bare.test_client().get("/orders/3?include=products", headers={"Accept": "application/vnd.api+json"})
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == "application/json"
+    assert response.json["data"]["relationships"] == {"products": {"data": [{"type": "product", "id": "1"}]}}
+    assert response.json["included"][0]["type"] == "product"
+
+    assert bare.test_client().get("/unknown").status_code == 404
 
 
-@app.route("/pagination")
-@validate(exclude_none=True)
-def get_pagination():
-    # Built manually in the view, the query model gets the pagination from the request
-    return {"size": JsonApiQueryModel().pagination.size}
-
-
-@pytest.fixture()
-def client():
-    return app.test_client()
-
-
-def test_plain_view_result_kept(client):
-    response = client.get("/error")
-    assert response.status_code == 405
-    assert "application/vnd.api+json" not in response.headers["Content-Type"]
-    assert response.text == "error"
-
-
-def test_pagination_from_request(client):
-    assert client.get("/pagination?page[size]=5").json == {"size": 5}
+def test_query_model_outside_a_request():
     assert JsonApiQueryModel().pagination.size == 20
 
 

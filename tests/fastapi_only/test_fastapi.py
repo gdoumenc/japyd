@@ -3,7 +3,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
 
-from japyd import JsonApiQueryModel, MultiResourcesTopLevel, Resource, SingleResourceTopLevel, TopLevel
+from japyd import MultiResourcesTopLevel, Resource, SingleResourceTopLevel, TopLevel
 from japyd.fastapi import JsonApiApp, JsonApiQuery, JsonApiResponse, JsonApiRoute, JsonApiRouter, to_response
 
 
@@ -89,17 +89,6 @@ def test_expose_errors_from_debug():
     response = TestClient(app).get("/")
     assert response.status_code == 500
     assert response.json()["errors"][0]["detail"] == "boom"
-
-
-def test_query_model_built_in_the_view():
-    app = FastAPI()
-    JsonApiApp(app)
-
-    @app.get("/")
-    def get():
-        return {"size": JsonApiQueryModel().pagination.size}
-
-    assert TestClient(app).get("/?page[size]=5").json() == {"size": 5}
 
 
 def test_to_response():

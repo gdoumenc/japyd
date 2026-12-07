@@ -5,7 +5,7 @@ from typing import Annotated
 
 from pydantic import AnyUrl, field_serializer
 
-from japyd import JsonApiBaseModel, Link
+from japyd import JsonApiBaseModel, JsonApiBodyModel, JsonApiQueryModel, Link, SingleResourceTopLevel
 
 
 class Item(JsonApiBaseModel):
@@ -81,3 +81,36 @@ def book(book_id: str) -> Book:
 def order(order_id: str) -> Order:
     product = Product(id="1", price=100.0)
     return Order(id=order_id, customer_id="123", products=[product], items=[product], status="open")
+
+
+class Example(JsonApiBaseModel):
+    jsonapi_type: t.ClassVar[str] = "example"
+
+    name: str = "Brian O'Connor"
+    notice: int = 10
+
+    @property
+    def jsonapi_id(self) -> str:
+        return "1"
+
+
+class ExampleBodyModel(JsonApiBodyModel):
+    """A body model with a typed data, not a JSON:API resource."""
+
+    data: Example | None = None  # type: ignore[assignment]
+
+
+def parsed(query: JsonApiQueryModel) -> dict:
+    """The parsed query, as returned by the /query route."""
+    return {
+        "filters": [f.model_dump(mode="json", exclude_none=True) for f in query.filters],
+        "include": sorted(query.include),
+        "fields": {k: sorted(v) for k, v in query.fields.items()},
+        "sort": query.sort,
+        "pagination": query.pagination.model_dump(exclude_none=True),
+        "flatten": query.flatten,
+    }
+
+
+def match_example(example: Example, query: JsonApiQueryModel) -> SingleResourceTopLevel:
+    return query.one(example) if query.match(example) else SingleResourceTopLevel.empty()

@@ -64,3 +64,15 @@ def test_created_without_location(client):
     assert response.status_code == 201
     assert "Location" not in response.headers
     assert response.json["data"]["id"] == "44"
+
+
+def test_query_model_built_in_the_view(client):
+    # Without the validated query, the model built in the view gets the pagination from the request
+    assert client.get("/pagination?page[size]=5").json == {"size": 5}
+
+
+def test_plain_view_result_kept(client):
+    response = client.get("/plain", headers={"Accept": "*/*"})
+    assert response.status_code == 405
+    assert response.text == "error"
+    assert "application/vnd.api+json" not in response.headers["Content-Type"]

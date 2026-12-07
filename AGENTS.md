@@ -46,7 +46,9 @@ pdm run pytest          # tests only
 - Python 3.11+, CI runs 3.11 to 3.14.
 - `ruff check src` and `mypy src` must pass.
 - Only `flask.py` and `fastapi.py` import a web framework (`client.py` imports requests); `__init__.py` imports them
-  lazily. CI checks it by running the tests with each extra installed alone.
+  lazily. CI checks it by running the tests with each extra installed alone, with the latest and the minimum
+  supported versions of Flask and FastAPI: update the `flask-min` and `fastapi-min` jobs of `tests.yml` with the
+  minimum versions of `pyproject.toml`.
 - Raise `JsonApiError` subclasses in the core, never framework exceptions; `models.py` raises `FilterError`,
   converted to `BadRequestError` (400) in `dotnet.py`. A `JsonApiError` is not a `ValueError`, so it goes through the
   pydantic validators.

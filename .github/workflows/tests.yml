@@ -32,20 +32,31 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           slug: gdoumenc/japyd
 
-  # Each extra installed alone, to check the core never imports a framework
+  # Each extra installed alone, to check the core never imports a framework,
+  # with the latest and the minimum supported versions of Flask and FastAPI
   extras:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: [ "3.11", "3.14" ]
-        target: [ core, flask, fastapi ]
+        target: [ core, flask, flask-min, fastapi, fastapi-min ]
         include:
           - target: core
             packages: "."
           - target: flask
             packages: ".[flask,client]"
+          - target: flask-min
+            packages: ".[flask,client] flask==2.3.0 'werkzeug<3' flask-pydantic==0.13.1"
           - target: fastapi
             packages: ".[fastapi] httpx2"
+          - target: fastapi-min
+            packages: ".[fastapi] fastapi==0.115.0 httpx"
+        exclude:
+          - target: flask-min
+            python-version: "3.14"
+          - target: fastapi-min
+            python-version: "3.14"
     name: ${{ matrix.target }} (${{ matrix.python-version }})
     steps:
       - uses: actions/checkout@v5

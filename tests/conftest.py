@@ -1,4 +1,13 @@
+import importlib.util
+
 import pytest
+
+# The integration tests are only collected if their framework is installed, the core ones always are
+collect_ignore = [
+    directory
+    for directory, module in (("flask_only", "flask_pydantic"), ("fastapi_only", "fastapi"))
+    if importlib.util.find_spec(module) is None
+]
 
 data = {
     "data": {

@@ -8,7 +8,7 @@
 [![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https://raw.githubusercontent.com/gdoumenc/japyd/refs/heads/main/pyproject.toml)](https://pypi.org/project/japyd/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-**japyd** turns your Pydantic models into a [JSON:API](https://jsonapi.org/) server with Flask.
+**japyd** turns your Pydantic models into a [JSON:API](https://jsonapi.org/) server with Flask or FastAPI.
 Write plain models, return them from your views, and get relationships, included resources, filtering, sorting,
 sparse fieldsets, pagination and standard errors for free.
 
@@ -25,13 +25,22 @@ One line in your view handles that query. You don't write a serializer, a schema
 - **A real query language.** Filters use the [JsonApiDotNetCore](https://www.jsonapi.net/usage/reading/filtering.html)
   syntax: `and`, `or`, `not`, `has`, comparisons, string matching, dotted paths through relationships and JSON fields.
 - **Spec compliant by default.** `include`, `fields`, `sort`, `page`, `meta.count` and JSON:API error documents.
-- **Small and typed.** Four modules on top of Flask and Pydantic 2, fully type hinted.
+- **Flask or FastAPI.** The same models, queries and responses on both, with the same JSON:API documents and errors.
+- **Small and typed.** A framework independent core on Pydantic 2, fully type hinted.
 
 ## Quick start
 
 ```bash
-pip install japyd
+pip install 'japyd[flask]'     # or 'japyd[fastapi]'
 ```
+
+| Extra | For |
+| --- | --- |
+| `japyd[flask]` | the Flask integration, with Flask-Pydantic |
+| `japyd[fastapi]` | the FastAPI integration |
+| `japyd[client]` | the `JapydClient` JSON:API client, with requests |
+
+`pip install japyd` alone gives the framework independent core: models, query parsing, filtering and documents.
 
 Save this as `app.py`:
 
@@ -42,7 +51,8 @@ from typing import ClassVar
 from flask import Flask
 from flask_pydantic import validate
 
-from japyd import JsonApiApp, JsonApiBaseModel, JsonApiQueryModel
+from japyd import JsonApiBaseModel, JsonApiQueryModel
+from japyd.flask import JsonApiApp
 
 
 class Author(JsonApiBaseModel):
@@ -90,6 +100,34 @@ Run it:
 flask --app app run
 curl "http://localhost:5000/books/1?include=author"
 ```
+
+With FastAPI, the models are the same and the views declare the query as `JsonApiQuery`:
+
+```python
+from fastapi import FastAPI
+
+from japyd.fastapi import JsonApiApp, JsonApiQuery
+
+app = FastAPI()
+JsonApiApp(app)  # before the routes: JSON:API routes, errors and content type
+
+
+@app.get("/books")
+def list_books(query: JsonApiQuery):
+    return query.paginate(query.select(BOOKS))
+
+
+@app.get("/books/{book_id}")
+def get_book(book_id: str, query: JsonApiQuery):
+    return query.one(next((b for b in BOOKS if b.id == book_id), None))
+```
+
+```bash
+fastapi dev app.py
+curl "http://localhost:8000/books/1?include=author"
+```
+
+Both return the same document:
 
 ```json
 {
@@ -155,8 +193,8 @@ class Order(JsonApiBaseModel):
 
 ### Responses
 
-`JsonApiQueryModel` is parsed from the query string by
-[Flask-Pydantic](https://github.com/pallets-eco/flask-pydantic) and builds the response:
+`JsonApiQueryModel` is parsed from the query string, by [Flask-Pydantic](https://github.com/pallets-eco/flask-pydantic)
+with Flask or by the `JsonApiQuery` dependency with FastAPI, and builds the response:
 
 | Method | Returns |
 | --- | --- |
@@ -227,6 +265,8 @@ Not supported yet: `count()`, `isType()` and filter scoping on relationships (`f
 
 ### Request bodies
 
+With Flask:
+
 ```python
 from flask import url_for
 
@@ -239,6 +279,16 @@ def create_author(body: SingleBodyModel, query: JsonApiQueryModel):
     author = Author.from_resource(body.data)  # validates the attributes, 409 Conflict on a wrong type
     author.id = save(author)
     return query.created(author, location=url_for("get_author", author_id=author.id))  # 201 Created
+```
+
+With FastAPI:
+
+```python
+@app.post("/authors", status_code=201)  # the status for OpenAPI, the response has it anyway
+def create_author(body: SingleBodyModel, query: JsonApiQuery):
+    author = Author.from_resource(body.data)
+    author.id = save(author)
+    return query.created(author, location=str(app.url_path_for("get_author", author_id=author.id)))
 ```
 
 `query.created` returns the resource with `201 Created` and the `Location` header, taken from the resource `self`
@@ -256,11 +306,16 @@ link when `location` is not given. When the client gives the id and the server c
 { "errors": [{ "id": "404", "status": "404", "title": "Not Found", "detail": "..." }] }
 ```
 
-- HTTP exceptions keep their status, title and description.
+- Raise a `JsonApiError` from anywhere: `BadRequestError` (400), `NotFoundError` (404), `ConflictError` (409),
+  `UnprocessableEntityError` (422), `ServerError` (500), or `JsonApiError(detail, status=429)` for another status.
+- HTTP exceptions of the framework (werkzeug or Starlette) keep their status, title and description.
+- An invalid request body, query or path parameter returns `400` with one error per invalid value, and its `source`:
+  `{"pointer": "/data/attributes/name"}` in the body, `{"parameter": "page[size]"}` in the query.
 - A `ResourceTypeError` (a body resource of the wrong type in `from_resource`) returns `409 Conflict`.
-- Unhandled exceptions are logged and returned as a generic `500`. Their type and message are exposed only in debug mode
-  or with `app.config["JSONAPI_EXPOSE_ERRORS"] = True`.
-- An application handler registered on `Exception` before `JsonApiApp` is still called, and its response is wrapped.
+- Unhandled exceptions are logged and returned as a generic `500`. Their type and message are exposed only in debug mode,
+  with `app.config["JSONAPI_EXPOSE_ERRORS"] = True` (Flask) or `JsonApiApp(app, expose_errors=True)` (FastAPI).
+- An application handler registered on `Exception` is still used: with Flask, when registered before `JsonApiApp`,
+  its response is wrapped in an error document; with FastAPI, its response is returned as is.
 - The response content type is `application/vnd.api+json` when the client accepts it, `application/json` otherwise
   (`*/*`, `application/json` or no `Accept`).
 - As the specification requires, a request with `Content-Type: application/vnd.api+json` and a parameter other than
@@ -269,9 +324,22 @@ link when `location` is not given. When the client gives the id and the server c
 
 Return your own error with `TopLevel.error(code=409, title="Conflict", detail="Already exists")`.
 
+### FastAPI routes
+
+`JsonApiApp(app)` makes the routes declared after it `JsonApiRoute`s, which return the view results as with Flask:
+a toplevel serialized without the `None` members, or a tuple like `query.created(...)`, `query.no_content()` or
+`TopLevel.error(...)`. A returned `Response` is kept as is, and the headers set on a `response: Response` parameter
+are kept.
+
+- Call `JsonApiApp(app)` before declaring the routes (a warning is raised otherwise), and use `JsonApiRouter` instead
+  of `APIRouter`.
+- The route `status_code` is the default status of a returned toplevel.
+- Give `response_model=SingleResourceTopLevel` (or `MultiResourcesTopLevel`) to document the response in OpenAPI.
+
 ### Reading JSON:API documents
 
-japyd also reads JSON:API documents, from a test client, another service or the bundled client:
+japyd also reads JSON:API documents, from a test client, another service or the bundled client
+(`pip install 'japyd[client]'`):
 
 ```python
 from japyd import JapydClient, TopLevel, extract_relationship, flatten_resource
@@ -291,6 +359,20 @@ books = JapydClient("http://localhost:5000")("get", "/books", params={"sort": "-
 Relationship paths can be nested (`lines.product`), and an empty to-one relationship (`"data": null`) gives `None`.
 A relationship given only by its `links` has no resource linkage: `relationship.has_data` is `False`, and extracting or
 flattening it raises `AttributeError` (an optional `?` flatten skips it), as it may be neither empty nor a to-many.
+
+## Upgrading from 1.x
+
+japyd 2.0 supports FastAPI, and Flask became optional:
+
+- Install `japyd[flask]` (and `japyd[client]` for `JapydClient`): `pip install japyd` no longer installs Flask.
+- Import the extension from `japyd.flask`: `from japyd.flask import JsonApiApp`. `from japyd import JsonApiApp` still
+  works with a `DeprecationWarning`.
+- japyd raises its own `JsonApiError`s instead of the werkzeug exceptions: catch `BadRequestError` instead of
+  `werkzeug.exceptions.BadRequest`, `UnprocessableEntityError` instead of `UnprocessableEntity`, and so on.
+- `query.no_content()` returns a `("", 204)` view result instead of a Flask `Response`.
+- A Flask-Pydantic validation error is a `400` JSON:API error document, as `JsonApiApp` sets
+  `FLASK_PYDANTIC_VALIDATION_ERROR_RAISE` (unless your configuration sets it to `False`).
+- A `JsonApiQueryModel` built in a view gets the `page[...]` parameters of the request only with `JsonApiApp`.
 
 ## For AI agents
 

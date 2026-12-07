@@ -1,23 +1,6 @@
 import pytest
-from flask import Flask
-from flask_pydantic import validate
 
-from japyd import JsonApiApp, JsonApiQueryModel, SingleBodyModel, TopLevel
-
-app = Flask(__name__)
-JsonApiApp(app)
-
-
-@app.post("/items")
-@validate(exclude_none=True)
-def create_item(body: SingleBodyModel, query: JsonApiQueryModel):
-    return query.one(body.data)
-
-
-@pytest.fixture()
-def client():
-    return app.test_client()
-
+from japyd import TopLevel
 
 BODY = '{"data": {"type": "item", "id": "1"}}'
 EXTENSION = 'ext="https://jsonapi.org/ext/atomic"'
@@ -31,6 +14,7 @@ PROFILE = 'profile="https://example.com/profile"'
 def test_supported_content_type(client, content_type):
     response = client.post("/items", data=BODY, content_type=content_type)
     assert response.status_code == 200
+    assert response.json["data"]["id"] == "1"
 
 
 @pytest.mark.parametrize(
@@ -50,6 +34,7 @@ def test_unsupported_content_type(client, content_type):
         ("application/vnd.api+json", "application/vnd.api+json"),
         (f"application/vnd.api+json; {PROFILE}", "application/vnd.api+json"),
         (f"application/vnd.api+json; {EXTENSION}, application/vnd.api+json", "application/vnd.api+json"),
+        ("application/vnd.api+json, text/html;q=0.9", "application/vnd.api+json"),
         ("application/json", "application/json"),
         ("*/*", "application/json"),
     ],
@@ -75,3 +60,11 @@ def test_not_acceptable(client, accept):
     assert response.headers["Content-Type"] == "application/vnd.api+json"
     top = TopLevel.model_validate(response.json)
     assert top.errors and top.errors[0].status == "406"
+
+
+def test_content_type_of_a_plain_response(client):
+    response = client.get("/json", headers={"Accept": "application/vnd.api+json"})
+    assert response.headers["Content-Type"] == "application/vnd.api+json"
+
+    response = client.get("/json", headers={"Accept": "*/*"})
+    assert response.headers["Content-Type"] == "application/json"

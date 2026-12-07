@@ -31,3 +31,32 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           slug: gdoumenc/japyd
+
+  # Each extra installed alone, to check the core never imports a framework
+  extras:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: [ "3.11", "3.14" ]
+        target: [ core, flask, fastapi ]
+        include:
+          - target: core
+            packages: "."
+          - target: flask
+            packages: ".[flask,client]"
+          - target: fastapi
+            packages: ".[fastapi] httpx2"
+    name: ${{ matrix.target }} (${{ matrix.python-version }})
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install japyd with the ${{ matrix.target }} dependencies only
+        run: pip install ${{ matrix.packages }} pytest
+
+      - name: Run tests
+        run: python -m pytest

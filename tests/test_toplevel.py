@@ -3,11 +3,11 @@ import json
 import pytest
 
 from japyd import (
+    MultiResourcesTopLevel,
     Relationship,
     Resource,
     ResourceIdentifier,
     SingleResourceTopLevel,
-    MultiResourcesTopLevel,
     TopLevel,
     extract_from_resource_identifier,
     extract_relationship,

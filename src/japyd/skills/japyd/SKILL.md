@@ -1,6 +1,6 @@
 ---
 name: japyd
-description: Build or modify JSON:API endpoints with the japyd library (Flask + Pydantic 2, JsonApiDotNetCore filter syntax). Use when the code imports japyd, or when writing Flask views returning JSON:API documents with JsonApiBaseModel, JsonApiQueryModel, SingleBodyModel or TopLevel.
+description: Build or modify JSON:API endpoints with the japyd library (Flask or FastAPI + Pydantic 2, JsonApiDotNetCore filter syntax). Use when the code imports japyd, or when writing Flask or FastAPI views returning JSON:API documents with JsonApiBaseModel, JsonApiQueryModel, JsonApiQuery, SingleBodyModel or TopLevel.
 ---
 
 # japyd
@@ -10,16 +10,13 @@ japyd turns Pydantic models into JSON:API resources and parses the query paramet
 
 ## Setup
 
+Install `japyd[flask]` or `japyd[fastapi]` (plus `japyd[client]` for `JapydClient`). Models, queries and responses
+are the same with both frameworks.
+
 ```python
 from typing import ClassVar
 
-from flask import Flask, url_for
-from flask_pydantic import validate
-
-from japyd import JsonApiApp, JsonApiBaseModel, JsonApiQueryModel, SingleBodyModel
-
-app = Flask(__name__)
-JsonApiApp(app)  # JSON:API error documents and content type, register it once
+from japyd import JsonApiBaseModel
 
 
 class Author(JsonApiBaseModel):
@@ -48,7 +45,19 @@ class Book(JsonApiBaseModel):
 
 Never use `one_or_none` for a resource fetched by id: a missing resource is a 404. Never return 204 for a `GET`.
 
+### Flask
+
 ```python
+from flask import Flask, url_for
+from flask_pydantic import validate
+
+from japyd import JsonApiQueryModel, SingleBodyModel
+from japyd.flask import JsonApiApp  # not from japyd (deprecated)
+
+app = Flask(__name__)
+JsonApiApp(app)  # JSON:API error documents and content type, register it once
+
+
 @app.get("/books/<book_id>")
 @validate(exclude_none=True)  # always exclude_none=True on japyd views
 def get_book(book_id: str, query: JsonApiQueryModel):
@@ -62,6 +71,33 @@ def create_author(body: SingleBodyModel, query: JsonApiQueryModel):
     author.id = db.save(author)
     return query.created(author, location=url_for("get_author", author_id=author.id))
 ```
+
+### FastAPI
+
+```python
+from fastapi import FastAPI
+
+from japyd import SingleBodyModel, SingleResourceTopLevel
+from japyd.fastapi import JsonApiApp, JsonApiQuery, JsonApiRouter
+
+app = FastAPI()
+JsonApiApp(app)  # BEFORE declaring routes; use JsonApiRouter() instead of APIRouter()
+
+
+@app.get("/books/{book_id}", response_model=SingleResourceTopLevel)
+def get_book(book_id: str, query: JsonApiQuery):  # query: JsonApiQuery, never a Query() model
+    return query.one(db.get_book(book_id))
+
+
+@app.post("/authors", status_code=201, response_model=SingleResourceTopLevel)
+def create_author(body: SingleBodyModel, query: JsonApiQuery):
+    author = Author.from_resource(body.data)
+    author.id = db.save(author)
+    return query.created(author, location=str(app.url_path_for("get_author", author_id=author.id)))
+```
+
+Return the japyd results directly (toplevels and tuples like `query.created(...)`): the JSON:API route serializes
+them without `None` members. Put the response model in `response_model=`, not in a return annotation.
 
 When the database paginates, pass the page and the total: `query.paginate(rows, full_list=False, total=count)`,
 with `query.pagination.number` and `query.pagination.size` (default 20) for the offset and limit.
@@ -93,8 +129,11 @@ with `query.pagination.number` and `query.pagination.size` (default 20) for the 
 
 - Filter syntax errors return 422, an unknown attribute or an incompatible type returns 400.
   Outside a view, `model.match(...)` raises `FilterError`.
-- Raise werkzeug exceptions (`NotFound`, `Conflict`...) in views: `JsonApiApp` turns them into error documents.
-- Unhandled exceptions give a generic 500, detailed only with `app.debug` or `JSONAPI_EXPOSE_ERRORS = True`.
+- Raise japyd errors in views: `NotFoundError("...")`, `ConflictError`, `BadRequestError`, `UnprocessableEntityError`,
+  or `JsonApiError(detail, status=429)`. Catch them (not werkzeug exceptions) around japyd calls.
+- Request validation errors (body, query, path) return 400 with a `source`, with Flask and FastAPI.
+- Unhandled exceptions give a generic 500, detailed only with `app.debug`, `JSONAPI_EXPOSE_ERRORS = True` (Flask) or
+  `JsonApiApp(app, expose_errors=True)` (FastAPI).
 - Clients must send `Content-Type: application/vnd.api+json` without parameter (or only `profile`):
   `; charset=utf-8` or `; ext=...` returns 415, and an `Accept` with only such JSON:API media types returns 406.
 - An error document never contains `data`: do not build a `TopLevel` with both resources and `errors`.

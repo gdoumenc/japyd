@@ -1,7 +1,7 @@
 [project]
 name = "japyd"
-version = "1.4.2"
-description = "JSON:API server toolkit for Flask and Pydantic: automatic relationships, JsonApiDotNetCore filter syntax, pagination and errors."
+version = "2.0.0"
+description = "JSON:API server toolkit for Flask or FastAPI and Pydantic: automatic relationships, JsonApiDotNetCore filter syntax, pagination and errors."
 authors = [
     { name = "gdoumenc", email = "gdoumenc@neorezo.io" },
 ]
@@ -14,6 +14,7 @@ keywords = [
     "json:api",
     "pydantic",
     "flask",
+    "fastapi",
     "rest",
     "api",
     "serialization",
@@ -25,6 +26,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
+    "Framework :: FastAPI",
     "Framework :: Flask",
     "Framework :: Pydantic :: 2",
     "Programming Language :: Python :: 3",
@@ -38,9 +40,18 @@ classifiers = [
 ]
 
 dependencies = [
-    "flask",
-    "flask-pydantic>=0.13.1",
     "pydantic>=2",
+]
+
+[project.optional-dependencies]
+flask = [
+    "flask>=2.3",
+    "flask-pydantic>=0.13.1",
+]
+fastapi = [
+    "fastapi>=0.115",
+]
+client = [
     "requests",
 ]
 
@@ -60,6 +71,11 @@ dev = [
     "ruff>=0.12.7",
     "pytest-cov>=6.2.1",
     "types-requests>=2.31.0.6",
+    "flask>=2.3",
+    "flask-pydantic>=0.13.1",
+    "fastapi>=0.115",
+    "httpx2",
+    "requests",
 ]
 
 [build-system]

@@ -7,13 +7,13 @@ from flask_pydantic import validate
 
 from japyd import (
     JapydClient,
-    JsonApiApp,
     JsonApiBaseModel,
     JsonApiQueryModel,
     MultiResourcesTopLevel,
     Resource,
     SingleResourceTopLevel,
 )
+from japyd.flask import JsonApiApp
 
 
 class Order(JsonApiBaseModel):

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import typing as t
+from http import HTTPStatus
 
-from flask import Flask, Response, make_response, request
 from pydantic import (
     AnyUrl,
     BaseModel,
@@ -12,17 +12,38 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from werkzeug.exceptions import HTTPException, InternalServerError, NotAcceptable, UnsupportedMediaType
-from werkzeug.http import parse_options_header
 
 JSONAPI_CONTENT_TYPE = "application/vnd.api+json"
 
-# No extension is supported, and the profiles may be ignored, so only the profile parameter is allowed
-SUPPORTED_MEDIA_TYPE_PARAMETERS = {"profile"}
+# Stable reason phrases, as Python 3.13 renamed 422 to Unprocessable Content
+_PHRASES = {HTTPStatus.UNPROCESSABLE_ENTITY.value: "Unprocessable Entity"}
 
 
 class ResourceTypeError(ValueError):
     """The resource type does not match the expected one, converted to 409 Conflict by JsonApiApp."""
+
+
+def status_phrase(status: int) -> str:
+    """Returns the reason phrase of an HTTP status, as the error title."""
+    try:
+        return _PHRASES.get(status) or HTTPStatus(status).phrase
+    except ValueError:
+        return "Unknown Error"
+
+
+def http_error_parts(e: t.Any) -> tuple[int, str, str]:
+    """Returns the status, title and detail of a JsonApiError, a werkzeug or a Starlette HTTPException."""
+    if isinstance(getattr(e, "status", None), int) and hasattr(e, "title"):
+        # japyd JsonApiError
+        return int(e.status), str(e.title), str(e.detail)
+    if hasattr(e, "code") and hasattr(e, "name"):
+        # werkzeug HTTPException
+        status = e.code or HTTPStatus.INTERNAL_SERVER_ERROR
+        return int(status), str(e.name), str(e.description or e)
+    status = getattr(e, "status_code", None) or HTTPStatus.INTERNAL_SERVER_ERROR
+    title = status_phrase(status)
+    detail = getattr(e, "detail", None)
+    return int(status), title, str(detail) if detail is not None else title
 
 
 class Link(BaseModel):
@@ -116,9 +137,11 @@ class TopLevel(BaseModel):
         return dumped
 
     @classmethod
-    def http_error(cls, e: HTTPException) -> tuple[TopLevel, int, dict]:
-        errors = [Error(id=str(e.code), title=e.name, detail=e.description, status=str(e.code))]
-        return TopLevel(errors=errors), e.code or 500, {"Content-Type": JSONAPI_CONTENT_TYPE}
+    def http_error(cls, e: t.Any) -> tuple[TopLevel, int, dict]:
+        """Returns the error document of a JsonApiError, a werkzeug or a Starlette HTTPException, as a view result."""
+        status, title, detail = http_error_parts(e)
+        errors = [Error(id=str(status), title=title, detail=detail, status=str(status))]
+        return TopLevel(errors=errors), status, {"Content-Type": JSONAPI_CONTENT_TYPE}
 
     @classmethod
     def error(
@@ -213,109 +236,6 @@ class MultiBodyModel(_JsonApiBodyModel):
     @property
     def toplevel(self) -> MultiResourcesTopLevel:
         return MultiResourcesTopLevel(**self.model_dump())
-
-
-class JsonApiApp:
-    """Flask's extension implementing JSON:API specification."""
-
-    def __init__(self, app: Flask | None = None):
-        self.app: Flask | None = None
-
-        if app:
-            self.init_app(app)
-
-    def init_app(self, app: Flask):
-        """
-        - Adds exception handler to transform any exception to TopLevel error.
-        - Checks the JSON:API media type parameters: 415 on the request content type, 406 on the accept header.
-        - Forces response content type to JSON:API.
-        """
-        self.app = app
-
-        handle_exception = app.error_handler_spec[None][None].get(Exception)
-        app.before_request(self._check_media_types)
-        app.after_request(self._change_content_type)
-
-        def _handle_exception(e: Exception) -> Response:
-            status_code: str
-            title: str
-            detail: str
-
-            if handle_exception:
-                try:
-                    resp = handle_exception(e)
-                    if not isinstance(resp, Response):
-                        resp = make_response(resp)
-                    status_code = str(resp.status_code)
-                    title = str(e)
-                    detail = resp.data
-                except HTTPException as ex:
-                    status_code = str(ex.code or 500)
-                    title = ex.name
-                    detail = ex.description or str(ex)
-                except (TypeError, AttributeError, ValueError) as ex:
-                    status_code = "500"
-                    title = type(ex).__name__
-                    detail = f"Error in the application exception handler: {ex}"
-
-            elif isinstance(e, HTTPException):
-                status_code = str(e.code or 500)
-                title = e.name
-                detail = e.description or str(e)
-            elif isinstance(e, ResourceTypeError):
-                # As the JSON:API specification for a type not matching the endpoint
-                status_code = "409"
-                title = "Conflict"
-                detail = str(e)
-            else:
-                # The handler on Exception prevents Flask from logging the unhandled exception
-                app.logger.exception("Exception on %s [%s]", request.path, request.method)
-                status_code = "500"
-                if app.debug or app.config.get("JSONAPI_EXPOSE_ERRORS", False):
-                    title = type(e).__name__
-                    detail = str(e)
-                else:
-                    server_error = InternalServerError()
-                    title = server_error.name
-                    detail = server_error.description or ""
-
-            error = Error(id=status_code, title=title, detail=detail, status=status_code)
-            toplevel = TopLevel(errors=[error]).model_dump_json(exclude_none=True)
-            return make_response(toplevel, status_code, {"Content-Type": JSONAPI_CONTENT_TYPE})
-
-        app.error_handler_spec[None][None][Exception] = _handle_exception
-
-    @staticmethod
-    def _check_media_types() -> None:
-        content_type = request.headers.get("Content-Type")
-        if content_type:
-            mimetype, params = parse_options_header(content_type)
-            if mimetype == JSONAPI_CONTENT_TYPE and set(params) - SUPPORTED_MEDIA_TYPE_PARAMETERS:
-                msg = f"The JSON:API media type only supports the profile parameter: {content_type}"
-                raise UnsupportedMediaType(msg)
-
-        accepted = _accepted_jsonapi_parameters()
-        if accepted and all(set(params) - SUPPORTED_MEDIA_TYPE_PARAMETERS for params in accepted):
-            msg = "The JSON:API media type is only accepted with unsupported parameters or extensions"
-            raise NotAcceptable(msg)
-
-    def _change_content_type(self, resp: Response) -> Response:
-        # Exact media type, as a wildcard accept like */* must not change the content type
-        if not any(set(params) <= SUPPORTED_MEDIA_TYPE_PARAMETERS for params in _accepted_jsonapi_parameters()):
-            return resp
-
-        resp.content_type = JSONAPI_CONTENT_TYPE
-        return resp
-
-
-def _accepted_jsonapi_parameters() -> list[dict[str, str]]:
-    """Returns the media type parameters of each JSON:API media type instance of the accept header."""
-    accepted = []
-    for value in request.accept_mimetypes.values():
-        mimetype, params = parse_options_header(value)
-        if mimetype == JSONAPI_CONTENT_TYPE:
-            accepted.append(params)
-    return accepted
 
 
 @t.overload

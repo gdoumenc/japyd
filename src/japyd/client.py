@@ -1,6 +1,9 @@
 import typing as t
 
-import requests
+try:
+    import requests
+except ImportError as e:  # pragma: no cover
+    raise ImportError("JapydClient needs the client extra: pip install 'japyd[client]'") from e
 
 from .jsonapi import JSONAPI_CONTENT_TYPE, MultiResourcesTopLevel, SingleResourceTopLevel
 

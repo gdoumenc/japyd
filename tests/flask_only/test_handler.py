@@ -1,9 +1,9 @@
-import pytest
 from flask import Flask
 from flask_pydantic import validate
 from werkzeug.exceptions import UnprocessableEntity
 
-from japyd import JsonApiApp, TopLevel
+from japyd import TopLevel
+from japyd.flask import JsonApiApp
 
 
 class TestHandler:

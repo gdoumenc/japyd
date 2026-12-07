@@ -1,59 +1,6 @@
-import typing as t
-from typing import Annotated
-
 import pytest
-from flask import Flask
-from flask_pydantic import validate
-from pydantic import field_serializer
 
-from japyd import JsonApiApp, JsonApiBaseModel, JsonApiQueryModel, Resource, TopLevel
-
-
-class Product(JsonApiBaseModel):
-    jsonapi_type: t.ClassVar[str] = "product"
-
-    id: str
-    price: float
-
-
-class Customer(JsonApiBaseModel):
-    jsonapi_type: t.ClassVar[str] = "customer"
-
-    id: str
-    products: list[Product] = []
-
-
-class Order(JsonApiBaseModel):
-    jsonapi_type: t.ClassVar[str] = "order"
-
-    id: str
-    customer_id: str
-    products: list[Product]
-    items: Annotated[list[Product], "as_attribute"]  # This attribute will be an 'attribute' in JSON:API
-    status: str  # This attribute will be classical 'attribute'
-    customer: Customer | None = None
-    others: list[Product] | None = None
-
-    @field_serializer("items")
-    def serialize_items(self, items):
-        return [item.price for item in items]
-
-
-app = Flask(__name__)
-JsonApiApp(app)
-
-
-@app.route("/orders/<order_id>")
-@validate(exclude_none=True)
-def get_order(order_id, query: JsonApiQueryModel):
-    product = Product(id="1", price=100.0)
-    order = Order(id=order_id, customer_id="123", products=[product], items=[product], status="open")
-    return query.one_or_none(order)
-
-
-@pytest.fixture()
-def client():
-    return app.test_client()
+from japyd import Resource, TopLevel
 
 
 def test_include(client):
@@ -68,6 +15,8 @@ def test_include(client):
     assert "items" not in top.data.relationships
     assert "items" in top.data.attributes
     assert 100.0 in top.data.attributes["items"]
+    assert top.included is not None
+    assert top.included[0].type == "product"
 
 
 def test_empty_relationships(client):
@@ -90,3 +39,24 @@ def test_include_unknown(client, include):
     response = client.get(f"/orders/3?include={include}")
     assert response.status_code == 400
     assert include.split(".")[-1] in response.json["errors"][0]["detail"]
+
+
+class TestFlattenParameter:
+    def test_flatten_paths(self, client, recwarn):
+        response = client.get("/books/3?flattenPaths=author")
+        assert response.status_code == 200
+        data = response.json["data"]
+        assert data["attributes"]["author"] == {"type": "author", "id": "2", "name": "Frank Herbert"}
+        assert "relationships" not in data
+        assert not [w for w in recwarn if issubclass(w.category, DeprecationWarning)]
+
+    def test_deprecated_flatten(self, client):
+        with pytest.warns(DeprecationWarning, match="use flattenPaths instead"):
+            response = client.get("/books/3?flatten=author")
+        assert response.status_code == 200
+        assert response.json["data"]["attributes"]["author"]["name"] == "Frank Herbert"
+
+    def test_both_flatten_parameters(self, client):
+        response = client.get("/books/3?flatten=author&flattenPaths=author")
+        assert response.status_code == 400
+        assert "use only flattenPaths" in response.json["errors"][0]["detail"]

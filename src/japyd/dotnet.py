@@ -1,19 +1,15 @@
 from __future__ import annotations
 
 import re
+import types
 import typing as t
 import warnings
 from http import HTTPStatus
 
-from flask import Response, has_request_context, request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from werkzeug.exceptions import (
-    BadRequest,
-    InternalServerError,
-    NotFound,
-    UnprocessableEntity,
-)
 
+from .context import get_query_args
+from .errors import BadRequestError, NotFoundError, ServerError, UnprocessableEntityError
 from .filter import FilterError, Oper
 from .jsonapi import (
     Error,
@@ -55,6 +51,8 @@ COMPILED_FILTER_REGEXP = re.compile(rf"^\s*{FILTER_REGEXP}\s*$")
 LOGICAL_REGEXP = rf"^\s*(?P<oper>{Oper.NOT}|{Oper.OR}|{Oper.AND}|{Oper.HAS})\s*[(](?P<args>.*)[)]\s*$"
 COMPILED_LOGICAL_REGEXP = re.compile(LOGICAL_REGEXP)
 COMPILED_IDENTIFIER_REGEXP = re.compile(IDENTIFIER_REGEXP)
+
+UNION_TYPES = (t.Union, types.UnionType)
 
 # Maximum nesting of logical operators, to avoid a recursion error on a malicious filter
 MAX_FILTER_DEPTH = 32
@@ -118,7 +116,7 @@ JsonApiQueryFilter.model_rebuild()
 
 
 class JsonApiQueryModel(BaseModel):
-    """JSON:API query validated model from flask pydantic.
+    """JSON:API query model, validated from the query parameters by the Flask or FastAPI integration.
 
     As request's query defines the fields to be returned, the filters and other parameters
     use this query to paginate the result or the not_found method if no result.
@@ -135,6 +133,20 @@ class JsonApiQueryModel(BaseModel):
     # Given by the flattenPaths query parameter, the former flatten name being reserved by the JSON:API specification
     flatten: str | None = None
 
+    @classmethod
+    def from_query_params(cls, params: t.Iterable[tuple[str, str]]) -> t.Self:
+        """Returns the query model from the query parameters, as (name, value) pairs in the request order.
+
+        A repeated parameter is a list for a list or set field, like filter or include, and its first value otherwise.
+        """
+        data: dict[str, t.Any] = {}
+        for key, value in params:
+            if _is_sequence_field(cls, key):
+                data.setdefault(key, []).append(value)
+            else:
+                data.setdefault(key, value)
+        return cls.model_validate(data)
+
     def get_fields(self, jsonapi_type) -> set[str] | None:
         """Returns the list of fields to dump for the given JSON API type."""
         if self.fields and jsonapi_type:
@@ -146,21 +158,21 @@ class JsonApiQueryModel(BaseModel):
     def match(self, model: JsonApiBaseModel):
         """Checks if the model matches the query filters.
 
-        Raises BadRequest if a filter cannot be applied on the model.
+        Raises BadRequestError (400) if a filter cannot be applied on the model.
         """
         try:
             for filter in self.filters:
                 if not filter.match(model):
                     return False
         except FilterError as e:
-            raise BadRequest(str(e)) from e
+            raise BadRequestError(str(e)) from e
         return True
 
     def sort_values(self, values: t.Iterable[JsonApiBaseModel]) -> list[JsonApiBaseModel]:
         """Returns the values sorted as defined by the sort parameter: sort=-created,title.
 
         As JsonApiDotNetCore, a '-' prefix sorts descending, and null values are lower than any other value.
-        Raises BadRequest if an attribute is unknown or the values cannot be compared.
+        Raises BadRequestError (400) if an attribute is unknown or the values cannot be compared.
         """
         result = list(values)
         if not self.sort:
@@ -168,7 +180,7 @@ class JsonApiQueryModel(BaseModel):
 
         keys = [k.strip() for k in self.sort.split(",")]
         if any(not k or k == "-" for k in keys):
-            raise UnprocessableEntity(f"Wrong sort parameters: {self.sort}")
+            raise UnprocessableEntityError(f"Wrong sort parameters: {self.sort}")
 
         # Stable sorts applied from the last key to the first one
         try:
@@ -182,9 +194,9 @@ class JsonApiQueryModel(BaseModel):
 
                 result.sort(key=sort_key, reverse=descending)
         except FilterError as e:
-            raise BadRequest(str(e)) from e
+            raise BadRequestError(str(e)) from e
         except TypeError as e:
-            raise BadRequest(f"Cannot sort on {self.sort}: {e}") from e
+            raise BadRequestError(f"Cannot sort on {self.sort}: {e}") from e
         return result
 
     def select(self, values: t.Iterable[JsonApiBaseModel]) -> list[JsonApiBaseModel]:
@@ -192,14 +204,14 @@ class JsonApiQueryModel(BaseModel):
         return self.sort_values(v for v in values if self.match(v))
 
     @staticmethod
-    def no_content() -> Response:
-        """Returns a no content response."""
-        return Response(status=HTTPStatus.NO_CONTENT)
+    def no_content() -> tuple[str, int]:
+        """Returns an empty 204 No Content response, as a view result."""
+        return "", HTTPStatus.NO_CONTENT
 
     def one(self, value: JsonApiBaseModel | Resource | dict) -> SingleResourceTopLevel:
         """Returns a single JSON:API toplevel's data."""
         if value is None:
-            raise NotFound()
+            raise NotFoundError()
 
         self._check_include([value])
         included: list[Resource] = []
@@ -268,7 +280,7 @@ class JsonApiQueryModel(BaseModel):
             total = len(values)
         else:
             if self.pagination.size < len(values):
-                raise InternalServerError("The pagination size was not respected.")
+                raise ServerError("The pagination size was not respected.")
             data = values
             if total is not None:
                 has_next = total > self.pagination.size * self.pagination.number
@@ -298,6 +310,7 @@ class JsonApiQueryModel(BaseModel):
 
     @staticmethod
     def error(code: int, title: str, detail: str) -> tuple[TopLevel, int]:
+        """Returns an error document with its status, as a view result."""
         return (
             TopLevel(errors=[Error(id=str(code), title=title, detail=detail, status=str(code), code=str(code))]),
             code,
@@ -305,8 +318,9 @@ class JsonApiQueryModel(BaseModel):
 
     @staticmethod
     def not_found(detail: str | None = None) -> tuple[TopLevel, int]:
-        error = NotFound(description=detail)
-        return JsonApiQueryModel.error(error.code, error.name, error.get_description())
+        """Returns the 404 Not Found error document, as a view result."""
+        error = NotFoundError(detail)
+        return JsonApiQueryModel.error(error.status, error.title, error.detail)
 
     @model_validator(mode="before")
     def _parse_query_args(cls, data: dict) -> dict:
@@ -326,14 +340,14 @@ class JsonApiQueryModel(BaseModel):
                     fields.update(value)
                 else:
                     msg = f"Wrong fields parameters: must be defined as fields[<type>]=<field1>,<field2>,...{arg}"
-                    raise UnprocessableEntity(msg)
+                    raise UnprocessableEntityError(msg)
             elif arg.startswith("fields["):
                 groups = FIELDS_REGEXP.match(arg)
                 if groups:
                     fields[groups[1]] = set(value.split(","))
                 else:
                     msg = f"Wrong fields parameters: {arg}"
-                    raise UnprocessableEntity(msg)
+                    raise UnprocessableEntityError(msg)
 
         if filters:
             data["filters"] = filters
@@ -342,17 +356,17 @@ class JsonApiQueryModel(BaseModel):
 
         if FLATTEN_PARAMETER in data:
             if "flatten" in data:
-                raise BadRequest(f"Wrong flatten parameters: use only {FLATTEN_PARAMETER}, flatten is deprecated")
+                raise BadRequestError(f"Wrong flatten parameters: use only {FLATTEN_PARAMETER}, flatten is deprecated")
             data["flatten"] = data.pop(FLATTEN_PARAMETER)
-        elif "flatten" in data and has_request_context() and "flatten" in request.args:
+        elif "flatten" in data and "flatten" in (get_query_args() or {}):
             msg = f"The flatten query parameter is deprecated, use {FLATTEN_PARAMETER} instead"
             warnings.warn(msg, DeprecationWarning, stacklevel=2)
 
         # Pagination defined as page[number] and page[size] query arguments, or in the request if built manually
         if "pagination" not in data:
-            args = data if "page[number]" in data or "page[size]" in data else {}
-            if not args and has_request_context():
-                args = request.args
+            args: t.Mapping[str, t.Any] = data if "page[number]" in data or "page[size]" in data else {}
+            if not args:
+                args = get_query_args() or {}
             pagination = {}
             for key, arg in (("number", "page[number]"), ("size", "page[size]")):
                 if args.get(arg):
@@ -398,7 +412,8 @@ class JsonApiQueryModel(BaseModel):
         return paths
 
     def _check_include(self, values: t.Iterable[t.Any]) -> None:
-        """Raises BadRequest if an include path is not a relationship path of the models, as the specification requires.
+        """Raises BadRequestError if an include path is not a relationship path of the models, as the specification
+        requires.
 
         The paths added by flatten are not checked, as flatten has its own optional relationships.
         """
@@ -408,7 +423,8 @@ class JsonApiQueryModel(BaseModel):
         for cls in {type(v) for v in values if isinstance(v, JsonApiBaseModel)}:
             for path in include:
                 if not cls.has_relationship_path(path):
-                    raise BadRequest(f"Wrong include parameter: {path} is not a relationship of {cls.jsonapi_type}")
+                    msg = f"Wrong include parameter: {path} is not a relationship of {cls.jsonapi_type}"
+                    raise BadRequestError(msg)
 
     def _flat_resource(self, res: Resource, flat: dict) -> Resource:
         """Returns the flattened resource, keeping the relationships not merged in the attributes."""
@@ -445,7 +461,7 @@ class JsonApiQueryModel(BaseModel):
     @classmethod
     def _parse_filter(cls, filter: str, depth: int = 0) -> JsonApiQueryFilter:
         if depth > MAX_FILTER_DEPTH:
-            raise UnprocessableEntity(f"Wrong filter parameters: more than {MAX_FILTER_DEPTH} nested operators")
+            raise UnprocessableEntityError(f"Wrong filter parameters: more than {MAX_FILTER_DEPTH} nested operators")
         if reg := COMPILED_FILTER_REGEXP.match(filter):
             oper = reg.group("oper")
             if oper:
@@ -472,7 +488,7 @@ class JsonApiQueryModel(BaseModel):
                     subfilter = cls._parse_filter(args[1], depth + 1) if len(args) == 2 else None
                     return JsonApiQueryFilter(oper=oper, attr=args[0], subfilter=subfilter)
         msg = f"Wrong filter parameters: {filter}"
-        raise UnprocessableEntity(msg)
+        raise UnprocessableEntityError(msg)
 
     @classmethod
     def _parse_value(cls, reg):
@@ -485,6 +501,14 @@ class JsonApiQueryModel(BaseModel):
                 value = value[1:-1].replace("''", "'")
 
         return value
+
+
+def _is_sequence_field(model: type[BaseModel], name: str) -> bool:
+    field = model.model_fields.get(name)
+    if field is None:
+        return False
+    annotations = t.get_args(field.annotation) if t.get_origin(field.annotation) in UNION_TYPES else [field.annotation]
+    return any(t.get_origin(a) in (list, set, frozenset, tuple) or a in (list, set) for a in annotations)
 
 
 def _split_arguments(args: str) -> list[str] | None:

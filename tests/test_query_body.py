@@ -1,17 +1,19 @@
 import pytest
 from pydantic import ValidationError
-from werkzeug.exceptions import BadRequest, InternalServerError, UnprocessableEntity
 
 from japyd import (
+    BadRequestError,
     JsonApiBaseModel,
     JsonApiQueryModel,
     MultiBodyModel,
     MultiResourcesTopLevel,
     Resource,
     ResourceIdentifier,
+    ServerError,
     SingleBodyModel,
     SingleResourceTopLevel,
     TopLevel,
+    UnprocessableEntityError,
     extract_relationship,
 )
 
@@ -187,7 +189,7 @@ class TestQuery:
         assert not toplevel.meta["pagination"]["has_next"]
 
         query = JsonApiQueryModel(pagination={"size": 5})
-        with pytest.raises(InternalServerError):
+        with pytest.raises(ServerError):
             query.paginate(values, full_list=False)
 
     def test_flatten(self):
@@ -380,12 +382,12 @@ class TestFixes:
 
     @pytest.mark.parametrize("sort", ["unknown", "-unknown", "model_config"])
     def test_sort_unknown_attribute(self, sort):
-        with pytest.raises(BadRequest):
+        with pytest.raises(BadRequestError):
             JsonApiQueryModel(sort=sort).sort_values([SortedModel(id="1", name="a")])
 
     @pytest.mark.parametrize("sort", ["name,", "-", ",name"])
     def test_wrong_sort(self, sort):
-        with pytest.raises(UnprocessableEntity):
+        with pytest.raises(UnprocessableEntityError):
             JsonApiQueryModel(sort=sort).sort_values([SortedModel(id="1", name="a")])
 
     def test_empty_relationships_and_included_omitted(self):

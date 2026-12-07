@@ -79,8 +79,12 @@ def book(book_id: str) -> Book:
 
 
 def order(order_id: str) -> Order:
+    """An order with a product, and a customer with another product for the order 4."""
     product = Product(id="1", price=100.0)
-    return Order(id=order_id, customer_id="123", products=[product], items=[product], status="open")
+    customer = Customer(id="123", products=[Product(id="2", price=50.0)]) if order_id == "4" else None
+    return Order(
+        id=order_id, customer_id="123", products=[product], items=[product], status="open", customer=customer
+    )
 
 
 class Example(JsonApiBaseModel):

@@ -1,3 +1,9 @@
+"""JSON:API query parameters, with the JsonApiDotNetCore filter syntax, and the documents built from them.
+
+JsonApiQueryModel is validated from the query parameters (fields, filter, include, sort, page, flattenPaths), selects
+and sorts the models, and builds the response documents: one, one_or_none, created, paginate.
+"""
+
 from __future__ import annotations
 
 import re
@@ -59,12 +65,16 @@ MAX_FILTER_DEPTH = 32
 
 
 class JsonApiPagination(BaseModel):
+    """Pagination given by the page[number] (from 1) and page[size] query parameters."""
+
     number: int = Field(default=1, ge=1)
     size: int = Field(default=20, ge=1)
     total: int | None = None
 
 
 class JsonApiQueryFilter(BaseModel):
+    """A parsed filter expression: a comparison on an attribute, or a logical operator on subfilters."""
+
     model_config = ConfigDict(str_strip_whitespace=True)
 
     oper: Oper
@@ -74,18 +84,14 @@ class JsonApiQueryFilter(BaseModel):
     other_attr: str | None = None
 
     @model_validator(mode="before")
-    def parse_value(cls, data: dict) -> dict:
-        # On subfilter validation does nothing
+    def parse_value(cls, data: t.Any) -> t.Any:
+        """Converts the raw values of the any operator to strings or numbers; a subfilter instance is kept as is."""
         if isinstance(data, dict) and data["oper"] == Oper.ANY:
-            typed_values = []
-            for value in data["value"]:
-                value = _to_string_or_numeric(value)
-                typed_values.append(value)
-            data["value"] = typed_values
-
+            data["value"] = [_to_string_or_numeric(v) for v in data["value"]]
         return data
 
     def match(self, model) -> bool:
+        """Checks if the model matches the filter, raising FilterError if it cannot be applied on the model."""
         if self.oper == Oper.NOT:
             assert isinstance(self.subfilter, JsonApiQueryFilter)
             return not self.subfilter.match(model)
@@ -116,10 +122,10 @@ JsonApiQueryFilter.model_rebuild()
 
 
 class JsonApiQueryModel(BaseModel):
-    """JSON:API query model, validated from the query parameters by the Flask or FastAPI integration.
+    """JSON:API query parameters, validated from the request by the Flask or FastAPI integration.
 
-    As request's query defines the fields to be returned, the filters and other parameters
-    use this query to paginate the result or the not_found method if no result.
+    Selects and sorts the models with the filter and sort parameters, and builds the response documents with the
+    fields, include and flattenPaths parameters and the pagination.
     """
 
     model_config = ConfigDict(frozen=True, str_strip_whitespace=True)
@@ -208,16 +214,17 @@ class JsonApiQueryModel(BaseModel):
         """Returns an empty 204 No Content response, as a view result."""
         return "", HTTPStatus.NO_CONTENT
 
-    def one(self, value: JsonApiBaseModel | Resource | dict) -> SingleResourceTopLevel:
-        """Returns a single JSON:API toplevel's data."""
+    def one(self, value: JsonApiBaseModel | Resource | dict | None) -> SingleResourceTopLevel:
+        """Returns the document of a single resource, raising NotFoundError (404) if the value is None.
+
+        :param value: The resource, as a model, a resource or a dict with its type, id and attributes.
+        """
         if value is None:
             raise NotFoundError()
 
         self._check_include([value])
         included: list[Resource] = []
-        meta = {
-            "count": 1,
-        }
+        meta = {"count": 1}
         if isinstance(value, JsonApiBaseModel):
             data = value.as_resource(included, self)
         elif isinstance(value, Resource):
@@ -226,13 +233,11 @@ class JsonApiQueryModel(BaseModel):
             attributes = {k: v for k, v in value.items() if k not in ("id", "type")}
             data = Resource(id=value.get("id", ""), type=value.get("type", ""), attributes=attributes)
         res = SingleResourceTopLevel(data=data, included=included or None, meta=meta)
+        if not self.flatten:
+            return res
 
-        if self.flatten:
-            flat_res = self._flat_resource(data, flatten_resource(data, toplevel=res, pattern=self.flatten))
-            included = self._unflattened_included([value])
-            return SingleResourceTopLevel(data=flat_res, included=included or None, meta=meta)
-
-        return res
+        (flat_data,), included = self._flattened([data], res, [value])
+        return SingleResourceTopLevel(data=flat_data, included=included or None, meta=meta)
 
     def created(
         self, value: JsonApiBaseModel | Resource | dict, *, location: str | None = None
@@ -250,8 +255,8 @@ class JsonApiQueryModel(BaseModel):
         headers = {"Location": location} if location else {}
         return res, HTTPStatus.CREATED, headers
 
-    def one_or_none(self, value: JsonApiBaseModel | dict | None) -> SingleResourceTopLevel:
-        """Returns a single JSON:API toplevel's data."""
+    def one_or_none(self, value: JsonApiBaseModel | Resource | dict | None) -> SingleResourceTopLevel:
+        """Returns the document of a single resource, with null data if the value is None."""
         if value is None:
             return SingleResourceTopLevel.empty()
 
@@ -264,11 +269,11 @@ class JsonApiQueryModel(BaseModel):
         full_list: bool = True,
         total: int | None = None,
     ) -> MultiResourcesTopLevel:
-        """Returns multi JSON:API toplevel's data from a value iterable.
+        """Returns the document of a page of resources, with the pagination in its meta.
 
-        :param values: List for pagination.
-        :param full_list: If true, the list is fully completed.
-        :param total: The pagination total number of records if not a full list.
+        :param values: The resources, all of them if full_list, or only the requested page otherwise.
+        :param full_list: If True, the page is sliced from the values; otherwise the values are the page.
+        :param total: The total number of resources, if not a full list.
         """
         self._check_include(values)
         included: list[Resource] = []
@@ -300,13 +305,11 @@ class JsonApiQueryModel(BaseModel):
 
         resources: list[Resource] = [d if isinstance(d, Resource) else d.as_resource(included, self) for d in data]
         res = MultiResourcesTopLevel(data=resources, included=included or None, meta=meta)
-        if self.flatten:
-            flat_list = flatten_resource(resources, toplevel=res, pattern=self.flatten)
-            flat_res = [self._flat_resource(r, d) for r, d in zip(resources, flat_list, strict=True)]
-            included = self._unflattened_included(data)
-            return MultiResourcesTopLevel(data=flat_res, included=included or None, meta=meta)
+        if not self.flatten:
+            return res
 
-        return res
+        flat_data, included = self._flattened(resources, res, data)
+        return MultiResourcesTopLevel(data=flat_data, included=included or None, meta=meta)
 
     @staticmethod
     def error(code: int, title: str, detail: str) -> tuple[TopLevel, int]:
@@ -324,6 +327,7 @@ class JsonApiQueryModel(BaseModel):
 
     @model_validator(mode="before")
     def _parse_query_args(cls, data: dict) -> dict:
+        """Parses the filter, fields, flattenPaths and page[...] query parameters into the model fields."""
         filters = []
         fields = {}
         for arg, value in data.items():
@@ -378,11 +382,12 @@ class JsonApiQueryModel(BaseModel):
 
     @field_validator("include", mode="before")
     @classmethod
-    def parse_include(cls, include: set[str] | list[str] | None) -> set[str]:
+    def parse_include(cls, include: str | t.Iterable[str] | None) -> set[str]:
+        """Returns the include paths, given as a comma separated string or a list of them (repeated parameter)."""
         if not include:
             return set()
-        values = include if isinstance(include, set) else include[0].split(",")
-        return {v.strip() for v in values if v.strip()}
+        items = [include] if isinstance(include, str) else include
+        return {v.strip() for item in items for v in item.split(",") if v.strip()}
 
     @model_validator(mode="after")
     def _include_flatten(self) -> JsonApiQueryModel:
@@ -439,6 +444,24 @@ class JsonApiQueryModel(BaseModel):
             meta=res.meta,
         )
 
+    def _flattened(
+        self, resources: list[Resource], document: TopLevel, values: t.Iterable[t.Any]
+    ) -> tuple[list[Resource], list[Resource]]:
+        """Returns the flattened resources and the included resources not merged in them.
+
+        Raises BadRequestError (400) if a flattened relationship is missing.
+
+        :param resources: The primary resources of the document.
+        :param document: The document with the included resources to merge.
+        :param values: The values the resources were built from, to rebuild the included resources.
+        """
+        try:
+            flat_list = flatten_resource(resources, toplevel=document, pattern=self.flatten)
+        except AttributeError as e:
+            raise BadRequestError(f"Wrong {FLATTEN_PARAMETER} parameter: {e}") from e
+        flat_data = [self._flat_resource(r, d) for r, d in zip(resources, flat_list, strict=True)]
+        return flat_data, self._unflattened_included(values)
+
     def _unflattened_included(self, values: t.Iterable[t.Any]) -> list[Resource]:
         """Returns the included resources without the flattened ones, already merged in the attributes."""
         flatten_paths = self.flatten_paths
@@ -453,6 +476,7 @@ class JsonApiQueryModel(BaseModel):
 
     @property
     def query_pagination(self) -> JsonApiPagination:
+        """Deprecated, use pagination."""
         warnings.warn(
             "query_pagination is deprecated, use simply 'query.pagination' instead", DeprecationWarning, stacklevel=2
         )
@@ -460,6 +484,7 @@ class JsonApiQueryModel(BaseModel):
 
     @classmethod
     def _parse_filter(cls, filter: str, depth: int = 0) -> JsonApiQueryFilter:
+        """Parses a filter expression, raising UnprocessableEntityError (422) on a syntax error."""
         if depth > MAX_FILTER_DEPTH:
             raise UnprocessableEntityError(f"Wrong filter parameters: more than {MAX_FILTER_DEPTH} nested operators")
         if reg := COMPILED_FILTER_REGEXP.match(filter):
@@ -491,7 +516,8 @@ class JsonApiQueryModel(BaseModel):
         raise UnprocessableEntityError(msg)
 
     @classmethod
-    def _parse_value(cls, reg):
+    def _parse_value(cls, reg: re.Match) -> str | int | float | None:
+        """Returns the value of a comparison: a number, an unquoted string, or None for another attribute."""
         numeric = reg.group("numeric")
         if numeric:
             value = _to_numeric(numeric)
@@ -504,6 +530,7 @@ class JsonApiQueryModel(BaseModel):
 
 
 def _is_sequence_field(model: type[BaseModel], name: str) -> bool:
+    """Checks if a field of the model is a list or a set, possibly optional, to collect a repeated parameter."""
     field = model.model_fields.get(name)
     if field is None:
         return False
@@ -542,6 +569,7 @@ def _split_arguments(args: str) -> list[str] | None:
 
 
 def _to_string_or_numeric(value: str) -> str | int | float:
+    """Converts a quoted string, with its doubled quotes, or a numeric literal."""
     if value.startswith("'"):
         return value[1:-1].replace("''", "'")
     return _to_numeric(value)

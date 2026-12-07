@@ -1,3 +1,5 @@
+"""Filter operators of the JsonApiDotNetCore syntax, and the error of a filter that cannot be applied."""
+
 from enum import StrEnum
 
 
@@ -6,6 +8,8 @@ class FilterError(ValueError):
 
 
 class Oper(StrEnum):
+    """Filter operators, with their JsonApiDotNetCore names."""
+
     NOT = "not"
     OR = "or"
     AND = "and"
@@ -24,5 +28,5 @@ class Oper(StrEnum):
     STARTS_WITH_IGNORE_CASE = "startsWithIgnoreCase"
     ENDS_WITH_IGNORE_CASE = "endsWithIgnoreCase"
 
-    ANY = "any"  # Equals one value from set
+    ANY = "any"  # Equals one of the values
     HAS = "has"  # Collection is not empty, or has an item matching the filter

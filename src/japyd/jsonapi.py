@@ -1,3 +1,8 @@
+"""JSON:API documents as Pydantic models, and helpers to read their relationships.
+
+See https://jsonapi.org/format/ for the document structure.
+"""
+
 from __future__ import annotations
 
 import typing as t
@@ -15,67 +20,58 @@ from pydantic import (
 
 JSONAPI_CONTENT_TYPE = "application/vnd.api+json"
 
-# Stable reason phrases, as Python 3.13 renamed 422 to Unprocessable Content
-_PHRASES = {HTTPStatus.UNPROCESSABLE_ENTITY.value: "Unprocessable Entity"}
-
 
 class ResourceTypeError(ValueError):
     """The resource type does not match the expected one, converted to 409 Conflict by JsonApiApp."""
 
 
-def status_phrase(status: int) -> str:
-    """Returns the reason phrase of an HTTP status, as the error title."""
-    try:
-        return _PHRASES.get(status) or HTTPStatus(status).phrase
-    except ValueError:
-        return "Unknown Error"
-
-
-def http_error_parts(e: t.Any) -> tuple[int, str, str]:
-    """Returns the status, title and detail of a JsonApiError, a werkzeug or a Starlette HTTPException."""
-    if isinstance(getattr(e, "status", None), int) and hasattr(e, "title"):
-        # japyd JsonApiError
-        return int(e.status), str(e.title), str(e.detail)
-    if hasattr(e, "code") and hasattr(e, "name"):
-        # werkzeug HTTPException
-        status = e.code or HTTPStatus.INTERNAL_SERVER_ERROR
-        return int(status), str(e.name), str(e.description or e)
-    status = getattr(e, "status_code", None) or HTTPStatus.INTERNAL_SERVER_ERROR
-    title = status_phrase(status)
-    detail = getattr(e, "detail", None)
-    return int(status), title, str(detail) if detail is not None else title
-
-
 class Link(BaseModel):
+    """A link object, when a link has meta information."""
+
     href: str
     meta: dict | None = None
 
 
+Links = dict[str, AnyUrl | Link | None]
+
+
 class JsonApi(BaseModel):
+    """The jsonapi member, describing the server implementation."""
+
     version: str | None = None
     meta: dict | None = None
 
 
 class Error(BaseModel):
+    """An error object of an error document."""
+
     id: str | None = None
     status: str | None = None
     code: str | None = None
     title: str | None = None
     detail: str | None = None
+    # Where the error comes from: {"pointer": "/data/attributes/name"} or {"parameter": "sort"}
     source: dict | None = None
     meta: dict | None = None
 
 
 class ResourceIdentifier(BaseModel):
+    """Identifies a resource in a relationship: its type and id."""
+
     type: str
     id: str
     meta: dict | None = None
 
 
 class Relationship(BaseModel):
-    # None for an empty to-one relationship, [] for an empty to-many, and the data may be absent (only links or meta)
+    """A relationship of a resource.
+
+    Its data, the resource linkage, is None for an empty to-one relationship and [] for an empty to-many one. It may
+    also be absent, the relationship being given only by its links or meta: has_data is then False.
+    """
+
     data: ResourceIdentifier | list[ResourceIdentifier] | None = None
-    links: dict[str, AnyUrl | Link | None] | None = None
+    links: Links | None = None
     meta: dict | None = None
 
     @property
@@ -95,32 +91,37 @@ class Relationship(BaseModel):
 
 
 class Resource(BaseModel):
+    """A resource object: its identification, attributes and relationships."""
+
     type: str
     # The id may be missing in a creation request, the lid then identifies the resource in the request document
     id: str = ""
     lid: str | None = None
     attributes: dict = Field(default_factory=dict)
     relationships: dict[str, Relationship] | None = None
-    links: dict[str, AnyUrl | Link | None] | None = None
+    links: Links | None = None
     meta: dict | None = None
 
-    def flatten(self):
+    def flatten(self) -> dict:
+        """Returns the attributes with the id and the type, as a plain dict."""
         return {"id": self.id, "type": self.type, **self.attributes}
 
 
 class TopLevel(BaseModel):
+    """A JSON:API document, with resources (data) or errors."""
+
     data: Resource | list[Resource] | None = None
     errors: list[Error] | None = None
     meta: dict[str, t.Any] | None = None
     jsonapi: JsonApi | None = None
-    links: dict[str, AnyUrl | Link | None] | None = None
+    links: Links | None = None
     included: list[Resource] | None = None
 
     # The primary data is null for an empty single resource, kept on serialization even with exclude_none
     keep_null_data: t.ClassVar[bool] = False
 
     @model_validator(mode="after")
-    def _check_data_and_errors(self: t.Self):
+    def _check_data_and_errors(self) -> t.Self:
         if self.errors and self.data:
             raise ValueError("The members data and errors MUST NOT coexist in a JSON:API document.")
         return self
@@ -139,6 +140,8 @@ class TopLevel(BaseModel):
     @classmethod
     def http_error(cls, e: t.Any) -> tuple[TopLevel, int, dict]:
         """Returns the error document of a JsonApiError, a werkzeug or a Starlette HTTPException, as a view result."""
+        from .errors import http_error_parts  # imported here, as the errors module imports this one
+
         status, title, detail = http_error_parts(e)
         errors = [Error(id=str(status), title=title, detail=detail, status=str(status))]
         return TopLevel(errors=errors), status, {"Content-Type": JSONAPI_CONTENT_TYPE}
@@ -147,48 +150,58 @@ class TopLevel(BaseModel):
     def error(
         cls, *, code: int | None = None, title: str, detail: str, status: str | None = None
     ) -> tuple[TopLevel, int, dict]:
-        errors = [Error(id=str(code) if code else None, title=title, detail=detail, status=status or str(code or 500))]
-        return TopLevel(errors=errors), code or 500, {"Content-Type": JSONAPI_CONTENT_TYPE}
+        """Returns an error document as a view result: TopLevel.error(code=409, title="Conflict", detail="...").
+
+        :param code: The HTTP status, 500 by default. It is also the error id.
+        :param status: The status member of the error, the code by default.
+        """
+        error = Error(id=str(code) if code else None, title=title, detail=detail, status=status or str(code or 500))
+        status_code = code or HTTPStatus.INTERNAL_SERVER_ERROR
+        return TopLevel(errors=[error]), status_code, {"Content-Type": JSONAPI_CONTENT_TYPE}
 
 
 class SingleResourceTopLevel(TopLevel):
+    """A document with a single resource, or data null, and its count in meta."""
+
     data: Resource | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
 
     keep_null_data: t.ClassVar[bool] = True
 
     @model_validator(mode="after")
-    def validate_data(self: t.Self):
+    def validate_data(self) -> t.Self:
         if self.meta is None and not self.errors:
             self.meta = {"count": 0 if self.data is None else 1}
         return self
 
     @classmethod
     def empty(cls, meta=None, jsonapi=None, links=None) -> SingleResourceTopLevel:
-        if meta is None:
-            meta = {"count": 0}
-        return cls(data=None, meta=meta, jsonapi=jsonapi, links=links)
+        """Returns a document with data null, for an empty to-one relationship."""
+        return cls(data=None, meta={"count": 0} if meta is None else meta, jsonapi=jsonapi, links=links)
 
 
 class MultiResourcesTopLevel(TopLevel):
+    """A document with a list of resources, and their count in meta."""
+
     data: list[Resource] = Field(default_factory=list)  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @model_validator(mode="after")
-    def validate_data(self: t.Self):
+    def validate_data(self) -> t.Self:
         if self.meta is None and not self.errors:
             self.meta = {"count": len(self.data)}
         return self
 
     @classmethod
     def empty(cls, meta=None, jsonapi=None, links=None) -> MultiResourcesTopLevel:
-        if meta is None:
-            meta = {"count": 0}
-        return cls(data=[], meta=meta, jsonapi=jsonapi, links=links)
+        """Returns a document without resources."""
+        return cls(data=[], meta={"count": 0} if meta is None else meta, jsonapi=jsonapi, links=links)
 
 
 class _JsonApiBodyModel(BaseModel):
-    data: Resource | list[Resource] | None = None
+    """A JSON:API request document."""
+
     model_config = ConfigDict(frozen=True, str_strip_whitespace=True)
 
+    data: Resource | list[Resource] | None = None
     included: list[Resource] | None = Field(default_factory=list)
     meta: dict | None = None
     debug: bool = False
@@ -196,15 +209,18 @@ class _JsonApiBodyModel(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def parse_template(cls, data: t.Any) -> t.Any:
+        """Accepts the document in a 'toplevel' member, its other members being added to the document."""
         if isinstance(data, dict) and "toplevel" in data:
             return {**{k: v for k, v in data.items() if k != "toplevel"}, **data["toplevel"]}
         return data
 
 
 class JsonApiBodyModel(_JsonApiBodyModel):
+    """A request document with a single resource or a list of resources."""
 
     @property
     def attributes(self) -> dict[str, t.Any] | list[dict[str, t.Any]]:
+        """The attributes of the resource, or the list of the attributes of the resources."""
         if isinstance(self.data, list):
             return [d.attributes for d in self.data]
         return self.data.attributes if self.data else {}
@@ -215,10 +231,13 @@ class JsonApiBodyModel(_JsonApiBodyModel):
 
 
 class SingleBodyModel(_JsonApiBodyModel):
+    """A request document with a single resource: POST and PATCH bodies."""
+
     data: Resource | None = None
 
     @property
     def attributes(self) -> dict[str, t.Any]:
+        """The attributes of the resource, empty if there is no resource."""
         return self.data.attributes if self.data else {}
 
     @property
@@ -227,10 +246,13 @@ class SingleBodyModel(_JsonApiBodyModel):
 
 
 class MultiBodyModel(_JsonApiBodyModel):
+    """A request document with a list of resources."""
+
     data: list[Resource] = Field(default_factory=list)
 
     @property
     def attributes(self) -> list[dict[str, t.Any]]:
+        """The list of the attributes of the resources."""
         return [d.attributes for d in self.data]
 
     @property
@@ -238,70 +260,68 @@ class MultiBodyModel(_JsonApiBodyModel):
         return MultiResourcesTopLevel(**self.model_dump())
 
 
-@t.overload
-def extract_relationship(data: dict | str, relationship: str) -> list[dict] | dict | None:
-    ...
+# A document to read the relationships from
+Document = TopLevel | _JsonApiBodyModel
 
 
 @t.overload
-def extract_relationship(data: TopLevel, relationship: Relationship | str) -> list[Resource] | Resource | None:
-    ...
+def extract_relationship(data: dict | str, relationship: str) -> list[dict] | dict | None: ...
 
 
 @t.overload
-def extract_relationship(data: SingleBodyModel, relationship: Relationship | str) -> Resource | None:
-    ...
+def extract_relationship(data: TopLevel, relationship: Relationship | str) -> list[Resource] | Resource | None: ...
 
 
 @t.overload
-def extract_relationship(data: MultiBodyModel, relationship: Relationship | str) -> list[Resource]:
-    ...
+def extract_relationship(data: SingleBodyModel, relationship: Relationship | str) -> Resource | None: ...
+
+
+@t.overload
+def extract_relationship(data: MultiBodyModel, relationship: Relationship | str) -> list[Resource]: ...
+
+
+@t.overload
+def extract_relationship(data: Document, relationship: Relationship | str) -> list[Resource] | Resource | None: ...
 
 
 def extract_relationship(
     data, relationship: Relationship | str
 ) -> list[Resource] | Resource | list[dict] | dict | None:
-    """Returns the resource associated with the relationship if defined in included.
+    """Returns the included resources of a relationship of the primary data.
 
-    Returns None for an empty to-one relationship, and dicts if the data is given as a dict or a JSON string.
+    Returns None for an empty to-one relationship, a list for a to-many one or for a list of primary resources, and
+    dicts if the document is given as a dict or a JSON string. Raises AttributeError if a relationship or a resource is
+    missing.
 
-    :param data: The toplevel jsonapi structure, as a model, a dict or a JSON string.
-    :param relationship: The relationship to extract or the relationship path to extract.
-                         Relationship string may be composed with '.' to extract nested relationships.
+    :param data: The document, as a model, a dict or a JSON string.
+    :param relationship: The relationship, or the relationship path with '.' for nested ones: 'lines.product'.
     """
-    _data = _to_toplevel(data) if isinstance(data, (dict, str)) else data
+    as_dict = isinstance(data, dict | str)
+    document = _to_toplevel(data) if as_dict else data
 
     if isinstance(relationship, str):
-        identifiers = get_relation_identifiers(_data, _data.data, relationship)
+        identifiers = get_relation_identifiers(document, document.data, relationship)
     elif isinstance(relationship, Relationship):
         identifiers = _relationship_data(relationship, "relationship")
     else:
-        raise TypeError(f"Wrong relationship structure : {type(relationship)}.")
+        raise TypeError(f"Wrong relationship structure: {type(relationship)}.")
 
-    as_dict = isinstance(data, (dict, str))
     if isinstance(identifiers, list):
-        # Set in dictionary to avoid duplicate
-        resources: dict[tuple[str, str], Resource] = {}
-        for ident in identifiers:
-            res = extract_from_resource_identifier(_data, ident)
-            resources[(res.type, res.id)] = res
-        if as_dict:
-            return [r.model_dump() for r in resources.values()]
-        return list(resources.values())
+        # Keyed by type and id, as a resource may be related several times
+        resources = {(r.type, r.id): r for r in (extract_from_resource_identifier(document, i) for i in identifiers)}
+        return [r.model_dump() for r in resources.values()] if as_dict else list(resources.values())
 
     if identifiers is None:
         return None
-    res = extract_from_resource_identifier(_data, identifiers)
-    if as_dict:
-        return res.model_dump()
-    return res
+    resource = extract_from_resource_identifier(document, identifiers)
+    return resource.model_dump() if as_dict else resource
 
 
 @t.overload
 def flatten_resource(
     res: Resource | SingleResourceTopLevel,
     *,
-    toplevel: SingleResourceTopLevel | None = None,
+    toplevel: TopLevel | None = None,
     pattern: str | None = None,
 ) -> dict: ...
 
@@ -310,7 +330,7 @@ def flatten_resource(
 def flatten_resource(
     res: list[Resource] | MultiResourcesTopLevel,
     *,
-    toplevel: MultiResourcesTopLevel | None = None,
+    toplevel: TopLevel | None = None,
     pattern: str | None = None,
 ) -> list[dict]: ...
 
@@ -318,21 +338,23 @@ def flatten_resource(
 def flatten_resource(
     res: Resource | SingleResourceTopLevel | list[Resource] | MultiResourcesTopLevel,
     *,
-    toplevel: SingleResourceTopLevel | MultiResourcesTopLevel | None = None,
+    toplevel: TopLevel | None = None,
     pattern: str | None = None,
 ) -> dict | list[dict]:
-    """Creates a flattened dictionary representation of the resource.
-    The attributes of the resource are merged with the id and type of the resource.
-    The pattern is a comma separated string of relationships to flatten.
-    Relationships can be nested with '.' and at lastend a multiple relationships can be specified with '|'.
+    """Returns the resource as a plain dict: its type, id and attributes, with its related resources merged in.
 
-    Example: pattern = "order,tenant,order.lines.product|product_page"
-    The final dictionnary will contain :
-        - the attributes of the resource,
-        - the attributes of the 'order' relationship,
-        - the attributes of the 'tenant' relationship,
-        - the attributes of the 'product' relationship of the order.lines relationship
-        - the attributes of the 'product_page' relationship of the order.lines relationship.
+    The pattern is a comma separated list of relationship paths to merge, taken from the included resources:
+
+    - 'author' merges the author relationship as a dict (a list of dicts for a to-many, None if empty)
+    - 'order.lines.product' merges the order, its lines in the order and the product in each line
+    - 'lines.product|page' merges the product and the page of each line
+    - 'tenant?' merges the tenant if the resource has this relationship, and skips it otherwise
+
+    Raises AttributeError if a relationship is missing or its resource is not included.
+
+    :param res: The resource, a list of resources, or a document.
+    :param toplevel: The document with the included resources, required with a pattern if res is not a document.
+    :param pattern: The relationship paths to merge.
     """
     if isinstance(res, TopLevel):
         data = res.data
@@ -342,50 +364,41 @@ def flatten_resource(
         data = res
 
     if isinstance(data, list):
-        return [flatten_resource(r, toplevel=toplevel, pattern=pattern) for r in data]  # type: ignore
+        return [flatten_resource(r, toplevel=toplevel, pattern=pattern) for r in data]
 
     if not data:
         return {}
 
+    flat = {"type": data.type, "id": data.id, **data.attributes}
     if not pattern:
-        return {"type": data.type, "id": data.id, **data.attributes}
+        return flat
 
     if toplevel is None:
         raise ValueError("flatten_resource: toplevel must be provided if pattern is specified.")
 
-    flatten = flatten_resource(data)
-
-    for p in pattern.split(","):
-        if "." not in p:
-            _add_flatten_relationship(toplevel, data, flatten, p)
-        else:
-            _flatten_resource(toplevel, data, flatten, *p.split(".", 1))
-
-    return flatten
+    for path in pattern.split(","):
+        _flatten_path(toplevel, data, flat, path.strip())
+    return flat
 
 
-def extract_from_resource_identifier(
-    toplevel: TopLevel | SingleBodyModel | MultiBodyModel, identifier: ResourceIdentifier
-) -> Resource:
-    """Returns the resource associated with the resource identifier if defined in included.
+def extract_from_resource_identifier(toplevel: Document, identifier: ResourceIdentifier) -> Resource:
+    """Returns the included resource of a resource identifier, raising AttributeError if it is not included.
 
-    :param toplevel: The toplevel jsonapi structure.
-    :param identifier: The resource identifier.
+    :param toplevel: The document with the included resources.
+    :param identifier: The resource identifier, or a resource, a dict or a JSON string with the type and id.
     """
-    tl = _to_toplevel(toplevel)
+    document = _to_toplevel(toplevel)
     ident = _to_identifier(identifier)
-
-    # Get all attributes values of the included resources
-    if tl.included:
-        for r in tl.included:
-            if r.type == ident.type and r.id == ident.id:
-                return r
-    raise AttributeError(f"Cannot extract identifier {ident} from {tl}")
+    resource = next((r for r in document.included or () if r.type == ident.type and r.id == ident.id), None)
+    if resource is None:
+        raise AttributeError(f"Cannot extract identifier {ident} from {document}")
+    return resource
 
 
 def get_relation_identifiers(
-    toplevel, data, relationship: str
+    toplevel: Document, data: Resource | list[Resource] | None, relationship: str
 ) -> ResourceIdentifier | list[ResourceIdentifier] | None:
+    """Returns the resource linkage of a relationship path of the resources, as a single list for several resources."""
     if isinstance(data, list):
         flat_list: list[ResourceIdentifier] = []
         for d in data:
@@ -397,13 +410,13 @@ def get_relation_identifiers(
         return flat_list
 
     if "." not in relationship:
-        if not data.relationships or relationship not in data.relationships:
+        if data is None or not data.relationships or relationship not in data.relationships:
             raise AttributeError(f"Cannot extract relationship {relationship} from {toplevel}")
         return _relationship_data(data.relationships[relationship], relationship)
 
-    # Composed relationships
-    *first, last = relationship.split(".")
-    res = extract_relationship(toplevel, ".".join(first))
+    # A nested relationship is taken from the resources of its parent path
+    parent, last = relationship.rsplit(".", 1)
+    res = extract_relationship(toplevel, parent)
     if res is None:
         return None
     return get_relation_identifiers(toplevel, res, last)
@@ -416,89 +429,67 @@ def _relationship_data(rel: Relationship, name: str) -> ResourceIdentifier | lis
     return rel.data
 
 
-def _to_toplevel(toplevel) -> TopLevel:
+def _to_toplevel(toplevel: t.Any) -> TopLevel:
+    """Returns the document as a TopLevel, from a request document, a dict or a JSON string."""
     if isinstance(toplevel, TopLevel):
-        tl = toplevel
-    elif isinstance(toplevel, _JsonApiBodyModel):
-        tl = TopLevel(data=toplevel.data, included=toplevel.included, meta=toplevel.meta)
-    elif isinstance(toplevel, dict):
-        tl = TopLevel.model_validate(toplevel)
-    elif isinstance(toplevel, str):
-        tl = TopLevel.model_validate_json(toplevel)
-    else:
-        raise TypeError(f"Wrong toplevel structure: no data available for {type(toplevel)}.")
-    return tl
+        return toplevel
+    if isinstance(toplevel, _JsonApiBodyModel):
+        # Already validated: no need to validate the resources again
+        return TopLevel.model_construct(data=toplevel.data, included=toplevel.included, meta=toplevel.meta)
+    if isinstance(toplevel, dict):
+        return TopLevel.model_validate(toplevel)
+    if isinstance(toplevel, str):
+        return TopLevel.model_validate_json(toplevel)
+    raise TypeError(f"Wrong toplevel structure: no data available for {type(toplevel)}.")
 
 
-def _to_identifier(identifier) -> ResourceIdentifier:
+def _to_identifier(identifier: t.Any) -> ResourceIdentifier:
+    """Returns the resource identifier from a resource, a dict or a JSON string."""
     if isinstance(identifier, ResourceIdentifier):
-        ident = identifier
-    elif isinstance(identifier, Resource):
-        ident = ResourceIdentifier.model_validate(identifier.model_dump())
-    elif isinstance(identifier, dict):
-        ident = ResourceIdentifier.model_validate(identifier)
-    elif isinstance(identifier, str):
-        ident = ResourceIdentifier.model_validate_json(identifier)
-    else:
-        raise TypeError(f"Wrong resource identifier structure : {type(identifier)}.")
-    return ident
+        return identifier
+    if isinstance(identifier, Resource):
+        return ResourceIdentifier(type=identifier.type, id=identifier.id, meta=identifier.meta)
+    if isinstance(identifier, dict):
+        return ResourceIdentifier.model_validate(identifier)
+    if isinstance(identifier, str):
+        return ResourceIdentifier.model_validate_json(identifier)
+    raise TypeError(f"Wrong resource identifier structure: {type(identifier)}.")
 
 
-def _flatten_resource(
-    toplevel: TopLevel | SingleBodyModel | MultiBodyModel, current_res, current_flatten, first: str, lasts: str
-):
-    current_rel = current_res.relationships[first]
-    _relationship_data(current_rel, first)
-    if isinstance(current_rel.data, list):
-        current_flatten[first] = []
-        for r in current_rel.data:
-            extracted = extract_from_resource_identifier(toplevel, r)
-            frel = flatten_resource(extracted)
-            current_flatten[first].append(frel)
-            if "." in lasts:
-                _flatten_resource(toplevel, extracted, frel, *lasts.split(".", 1))
-            else:
-                _add_flatten_relationship(toplevel, extracted, frel, lasts)
-    elif current_rel.data is None:
-        current_flatten[first] = None
-    else:
-        extracted = extract_from_resource_identifier(toplevel, current_rel.data)
-        frel = flatten_resource(extracted)
-        current_flatten[first] = frel
-        if "." in lasts:
-            _flatten_resource(toplevel, extracted, frel, *lasts.split(".", 1))
-        else:
-            _add_flatten_relationship(toplevel, extracted, frel, lasts)
-
-
-def _add_flatten_relationship(
-    toplevel: TopLevel | SingleBodyModel | MultiBodyModel, res: Resource, flatten: dict, relationship: str
-):
-    # Handle multiple relationships (| separated)
-    if "|" in relationship:
-        for key in relationship.split("|"):
-            _add_flatten_relationship(toplevel, res, flatten, key)
+def _flatten_path(toplevel: Document, res: Resource, flat: dict, path: str) -> None:
+    """Merges in flat the related resources of the path: 'author', 'order.lines.product|page', 'tenant?'."""
+    name, _, rest = path.partition(".")
+    if not rest:
+        for alternative in name.split("|"):
+            _flatten_relationship(toplevel, res, flat, alternative)
         return
 
-    # Handle optional relationship (ending with ?)
-    optional = relationship.endswith("?")
-    if optional:
-        relationship = relationship[:-1]
+    # The rest of the path is merged in each flattened related resource
+    for related_res, related_flat in _flatten_relationship(toplevel, res, flat, name):
+        _flatten_path(toplevel, related_res, related_flat, rest)
+
+
+def _flatten_relationship(toplevel: Document, res: Resource, flat: dict, name: str) -> list[tuple[Resource, dict]]:
+    """Merges in flat the related resources of the relationship, and returns them with their flattened dict.
+
+    An optional relationship, ending with '?', is skipped if the resource has not this relationship or its data.
+    """
+    optional = name.endswith("?")
+    name = name.removesuffix("?")
 
     # A resource without relationships (e.g. restricted by fields[...]) has none of them
-    relationships = res.relationships or {}
-    if relationship not in relationships:
-        if not optional:
-            raise AttributeError(f"Relationship {relationship} not found in resource {res}")
-        return
+    rel = (res.relationships or {}).get(name)
+    if optional and (rel is None or not rel.has_data):
+        return []
+    if rel is None:
+        raise AttributeError(f"Relationship {name} not found in resource {res.type} {res.id}")
 
-    rel = relationships[relationship]
-    if not rel.has_data and optional:
-        return
-    _relationship_data(rel, relationship)
-    if isinstance(rel.data, list):
-        flatten[relationship] = [flatten_resource(extract_from_resource_identifier(toplevel, r)) for r in rel.data]
-    elif rel.data is None:
-        flatten[relationship] = None
-    else:
-        flatten[relationship] = flatten_resource(extract_from_resource_identifier(toplevel, rel.data))
+    data = _relationship_data(rel, name)
+    if data is None:
+        flat[name] = None
+        return []
+
+    related = [extract_from_resource_identifier(toplevel, i) for i in (data if isinstance(data, list) else [data])]
+    flattened = [{"type": r.type, "id": r.id, **r.attributes} for r in related]
+    flat[name] = flattened if isinstance(data, list) else flattened[0]
+    return list(zip(related, flattened, strict=True))

@@ -1,3 +1,5 @@
+"""Minimal JSON:API client, needing the client extra: pip install 'japyd[client]'."""
+
 import typing as t
 
 try:
@@ -15,6 +17,10 @@ class JapydClient:
     """
 
     def __init__(self, url: str, *, timeout: float | None = 30):
+        """
+        :param url: The base URL of the API.
+        :param timeout: The default timeout of the requests, in seconds.
+        """
         self.url = url.rstrip("/")
         self.timeout = timeout
 
@@ -25,6 +31,13 @@ class JapydClient:
     def __call__(self, method: str, entry: str, /, **kwargs) -> MultiResourcesTopLevel: ...
 
     def __call__(self, method: str, entry: str, /, id=None, **kwargs):
+        """Sends a request and returns the parsed document: a single resource with an id, a list otherwise.
+
+        :param method: The HTTP method.
+        :param entry: The path of the resources, relative to the base URL: 'articles'.
+        :param id: The id of a single resource: 'articles/1'.
+        :param kwargs: The arguments of requests.request: params, json, headers...
+        """
         kwargs.setdefault("timeout", self.timeout)
         kwargs["headers"] = {"Accept": JSONAPI_CONTENT_TYPE, **kwargs.get("headers", {})}
 

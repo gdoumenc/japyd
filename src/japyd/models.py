@@ -1,6 +1,9 @@
+"""Pydantic models as JSON:API resources: conversion to resources, and attribute resolution for the filters."""
+
 from __future__ import annotations
 
 import inspect
+import operator
 import types
 import typing as t
 
@@ -18,11 +21,28 @@ _UNKNOWN = object()
 _TYPED_OPERS = {Oper.EQUALS, Oper.ANY, Oper.LESS_THAN, Oper.LESS_OR_EQUAL, Oper.GREATER_THAN, Oper.GREATER_OR_EQUAL}
 _NOT_CONVERTED_TYPES = (str, list, tuple, set, dict, BaseModel)
 
+# Comparisons of the attribute value (first argument) with the filter value, equals and any being handled apart
+_COMPARISONS: dict[Oper, t.Callable[[t.Any, t.Any], bool]] = {
+    Oper.LESS_THAN: operator.lt,
+    Oper.LESS_OR_EQUAL: operator.le,
+    Oper.GREATER_THAN: operator.gt,
+    Oper.GREATER_OR_EQUAL: operator.ge,
+    Oper.CONTAINS: lambda attr, value: value in attr,
+    Oper.STARTS_WITH: lambda attr, value: attr.startswith(value),
+    Oper.ENDS_WITH: lambda attr, value: attr.endswith(value),
+    Oper.CONTAINS_IGNORE_CASE: lambda attr, value: value.lower() in attr.lower(),
+    Oper.STARTS_WITH_IGNORE_CASE: lambda attr, value: attr.lower().startswith(value.lower()),
+    Oper.ENDS_WITH_IGNORE_CASE: lambda attr, value: attr.lower().endswith(value.lower()),
+}
+
+_SEQUENCE_TYPES = (list, tuple, set)
+
 
 _TYPE_ADAPTERS: dict[type, TypeAdapter] = {}
 
 
 def _type_adapter(type_: type) -> TypeAdapter:
+    """Returns the cached type adapter of a type, as building one is costly."""
     if type_ not in _TYPE_ADAPTERS:
         _TYPE_ADAPTERS[type_] = TypeAdapter(type_)
     return _TYPE_ADAPTERS[type_]
@@ -45,21 +65,28 @@ def _convert(value: t.Any, attr_value: t.Any, attr: str) -> t.Any:
 class JsonApiBaseModel(BaseModel):
     """Base model for JSON:API resources.
 
-    A resource must have an id and a type. The type is defined as a class variable and the id is defined as a property.
+    The type is the jsonapi_type class variable, and the id the id field, or the jsonapi_id property if overridden.
+    A field typed as another JsonApiBaseModel, or a list of them, is a relationship; any other field is an attribute.
     """
 
     jsonapi_type: t.ClassVar[str] = "jsonapi.type.undefined"
 
     @property
     def jsonapi_id(self) -> str:
+        """The resource id: the id field by default."""
         return getattr(self, "id", "")
 
     @property
     def links(self) -> dict[str, AnyUrl | Link | None] | None:
+        """The resource links, none by default. Its 'self' link is the default Location of a created resource."""
         return None
 
     @classmethod
-    def from_resource(cls, res: Resource):
+    def from_resource(cls, res: Resource) -> t.Self:
+        """Validates the resource of a request document into the model, from its id and attributes.
+
+        Raises ResourceTypeError (409 Conflict) if the resource type is not the model one.
+        """
         if res.type != cls.jsonapi_type:
             raise ResourceTypeError(f"The resource type must be {cls.jsonapi_type}, not {res.type}.")
         return cls.model_validate(flatten_resource(res))
@@ -67,15 +94,14 @@ class JsonApiBaseModel(BaseModel):
     def as_resource(
         self, included: list[Resource], query: JsonApiQueryModel, *, key_prefix: str | None = None
     ) -> Resource:
-        """Converts the model into a JSON:API resource.
+        """Converts the model into a JSON:API resource, adding the related resources requested by include in included.
 
-        Args:
-            included: List of included resources for relationships
-            query: Query object containing the filtering parameters
-            key_prefix: Prefix for the relationship keys (used for nested relationships)
+        :param included: The included resources, completed with the related resources.
+        :param query: The query, giving the include paths and the sparse fieldsets.
+        :param key_prefix: The relationship path of this resource, to match the nested include paths.
         """
-
         jsonapi_id = self.jsonapi_id
+        # The type may also be declared as a pydantic field with a default
         jsonapi_type = (
             self.jsonapi_type if isinstance(self.jsonapi_type, str) else getattr(self.jsonapi_type, "default", "")
         )
@@ -89,42 +115,37 @@ class JsonApiBaseModel(BaseModel):
             """Adds the value in the included list if it is included in the query and returns a ResourceIdentifier."""
             # A resource identifier has no attributes to include, its resource is supposed to be included elsewhere
             if query.include and prefixed_key in query.include and isinstance(value, JsonApiBaseModel):
-                to_be_incl: Resource = value.as_resource(included, query, key_prefix=prefixed_key)
-                if len([r for r in included if r.type == to_be_incl.type and r.id == to_be_incl.id]) == 0:
-                    included.append(to_be_incl)
+                # Converted even if already included, as its own related resources depend on the include path
+                resource = value.as_resource(included, query, key_prefix=prefixed_key)
+                if not any(r.type == resource.type and r.id == resource.id for r in included):
+                    included.append(resource)
             if isinstance(value, ResourceIdentifier):
                 return value
             return ResourceIdentifier(type=value.jsonapi_type, id=value.jsonapi_id)
 
         fields = query.get_fields(jsonapi_type) if query else None
 
-        # Creates relationships
+        # The fields typed as resources are relationships, unless annotated "as_attribute"
         excluded_attributes = {"id", "type"}
-        for key, f in self.__class__.model_fields.items():
-
+        for key, f in type(self).model_fields.items():
             if fields is not None and key not in fields:
+                continue
+            if "as_attribute" in f.metadata or not _relationship_types(f.annotation):
                 continue
 
             value = getattr(self, key)
             prefixed_key = f"{key_prefix}.{key}" if key_prefix else key
-            if issubtype(f.annotation, JsonApiBaseModel):  # type: ignore[arg-type]
+            data: ResourceIdentifier | list[ResourceIdentifier] | None
+            if value is None:
+                # Still a relationship when empty: [] for a to-many, null for a to-one
+                data = [] if _is_to_many(f.annotation) else None
+            elif isinstance(value, list):
+                data = [_add_in_included(v, prefixed_key) for v in value]
+            else:
+                data = _add_in_included(value, prefixed_key)
+            relationships[key] = Relationship(data=data)
+            excluded_attributes.add(key)
 
-                # Bypass if annotated as a dict
-                if "as_attribute" in f.metadata:
-                    continue
-
-                data: ResourceIdentifier | list[ResourceIdentifier] | None
-                if value is None:
-                    # Still a relationship when empty: [] for a to-many, null for a to-one
-                    data = [] if _is_to_many(f.annotation) else None
-                elif isinstance(value, list):
-                    data = [_add_in_included(v, prefixed_key) for v in value]
-                else:
-                    data = _add_in_included(value, prefixed_key)
-                relationships[key] = Relationship(data=data)
-                excluded_attributes.add(key)
-
-        # Creates resource with attributes and relationships
         attributes = self.model_dump(include=fields, exclude=excluded_attributes)
         return Resource(
             id=jsonapi_id,
@@ -172,6 +193,11 @@ class JsonApiBaseModel(BaseModel):
         return value
 
     def match(self, oper: Oper, attr: str, value: t.Any) -> bool:
+        """Checks the attribute matches the filter operator and value: match(Oper.GREATER_THAN, "price", 10).
+
+        A string value is converted to the attribute type for equality, any and ordering operators.
+        Raises FilterError if the attribute is unknown or the operator cannot be applied.
+        """
         attr_value = self.resolve_attr(attr)
         if oper in _TYPED_OPERS:
             if oper == Oper.ANY:
@@ -184,38 +210,18 @@ class JsonApiBaseModel(BaseModel):
         if oper == Oper.ANY:
             return attr_value in value
 
+        comparison = _COMPARISONS.get(oper)
         # As in SQL, a null value is never ordered or contained
-        if attr_value is None or value is None:
+        if comparison is None or attr_value is None or value is None:
             return False
-
         try:
-            if oper == Oper.LESS_THAN:
-                return attr_value < value
-            if oper == Oper.LESS_OR_EQUAL:
-                return attr_value <= value
-            if oper == Oper.GREATER_THAN:
-                return attr_value > value
-            if oper == Oper.GREATER_OR_EQUAL:
-                return attr_value >= value
-            if oper == Oper.CONTAINS:
-                return value in attr_value
-            if oper == Oper.STARTS_WITH:
-                return attr_value.startswith(value)
-            if oper == Oper.ENDS_WITH:
-                return attr_value.endswith(value)
-            if oper == Oper.CONTAINS_IGNORE_CASE:
-                return value.lower() in attr_value.lower()
-            if oper == Oper.STARTS_WITH_IGNORE_CASE:
-                return attr_value.lower().startswith(value.lower())
-            if oper == Oper.ENDS_WITH_IGNORE_CASE:
-                return attr_value.lower().endswith(value.lower())
+            return comparison(attr_value, value)
         except (TypeError, AttributeError) as e:
             raise FilterError(f"Cannot apply {oper} on {attr} with value {value!r}") from e
-        return False
 
 
 class JapydDictBaseModel(JsonApiBaseModel):
-    """Base model for JSON:API resources."""
+    """Base model for resources whose JSON:API type is given by their 'type' field, not by a class variable."""
 
     @property
     def jsonapi_type(self) -> str:
@@ -246,42 +252,18 @@ def _annotation_args(annotation: t.Any) -> list[t.Any]:
 
 
 def _is_to_many(annotation: t.Any) -> bool:
-    return any(t.get_origin(a) in (list, tuple, set) for a in _annotation_args(annotation))
+    """Checks the annotation is a collection: list[Line] or list[Line] | None."""
+    return any(t.get_origin(a) in _SEQUENCE_TYPES for a in _annotation_args(annotation))
 
 
-def _relationship_types(annotation: t.Any) -> list[type[JsonApiBaseModel]]:
-    """Returns the resource models of a relationship annotation: list[Line] or Tenant | ResourceIdentifier | None."""
-    result = []
+def _relationship_types(annotation: t.Any) -> tuple[type[JsonApiBaseModel], ...]:
+    """Returns the resource models of an annotation, empty if not a relationship: list[Line] gives Line, and
+    Tenant | ResourceIdentifier | None gives Tenant.
+    """
+    result: list[type[JsonApiBaseModel]] = []
     for arg in _annotation_args(annotation):
-        if t.get_origin(arg) in (list, tuple, set):
+        if t.get_origin(arg) in _SEQUENCE_TYPES:
             result.extend(_relationship_types(t.get_args(arg)[0]))
         elif isinstance(arg, type) and issubclass(arg, JsonApiBaseModel):
             result.append(arg)
-    return result
-
-
-T = t.TypeVar("T", bound="BaseModel")
-UnionType = getattr(types, "UnionType", t.Union)
-
-
-def issubtype(type_: type, of_class: t.Generic[T]) -> T | None:  # type: ignore[valid-type]
-    """Returns the subtype of a generic type if it is a subtype of the given class."""
-    try:
-        if issubclass(type(type_), types.GenericAlias) or issubclass(type_, t.Generic):  # type: ignore[arg-type]
-            type_ = t.get_args(type_)[0]
-    except TypeError:
-        pass
-
-    origin = t.get_origin(type_) or type_
-    if origin is t.Union or origin is UnionType:
-        for type__ in t.get_args(type_):
-            type__ = issubtype(type__, of_class)
-            if type__:
-                return type__
-        return None
-
-    try:
-        return origin if issubclass(origin, of_class) else None  # type: ignore
-    except TypeError:
-        # Should check for ForwardRef
-        return None
+    return tuple(result)

@@ -122,7 +122,9 @@ with `query.pagination.number` and `query.pagination.size` (default 20) for the 
   Strings are quoted with `'` (doubled to escape), `null`, `true`, `false` and numbers are unquoted, an unquoted name
   is another attribute. Dotted paths follow to-one relationships and dict attributes; use `has` for to-many.
 - `flattenPaths=author,lines.product|page?` (japyd extension, `query.flatten` in Python) merges relationships into
-  the attributes. `flatten` is its deprecated name: do not use it in new code.
+  the attributes. No `include` needed: flattened relationships are removed from `included`. `?` makes a segment
+  optional; a missing non optional relationship returns 400. `flatten` is its deprecated name: do not use it in new
+  code.
 - `query.select(models)` filters and sorts in Python; with a database, translate `query.filters` instead.
 
 ## Errors

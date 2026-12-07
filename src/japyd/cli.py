@@ -1,3 +1,5 @@
+"""japyd-skill command: installs or prints the Agent Skill shipped in the package."""
+
 import argparse
 import sys
 from importlib.resources import files
@@ -32,6 +34,7 @@ def install(target: Path, force: bool = False) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Runs the command, returning its exit status."""
     parser = argparse.ArgumentParser(prog="japyd-skill", description="Install the japyd Agent Skill.")
     commands = parser.add_subparsers(dest="command", required=True)
 

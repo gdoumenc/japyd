@@ -283,7 +283,7 @@ class Order(JsonApiBaseModel):
 
 | Parameter | Example | |
 | --- | --- | --- |
-| `include` | `include=author,comments.user` | related resources to add in `included`, `400` if not a relationship |
+| `include` | `include=author,comments.user` | related resources to add in `included` (may be repeated), `400` if not a relationship |
 | `fields` | `fields[book]=title,price` | sparse fieldsets, per type |
 | `filter` | `filter=equals(status,'open')` | see [Filtering](#filtering); several `filter` are combined with `and` |
 | `sort` | `sort=-published,title` | `-` for descending, null values first |
@@ -296,8 +296,10 @@ A page gives its metadata in `meta`:
 { "count": 3, "pagination": { "page": 1, "per_page": 2, "has_next": true, "has_prev": false } }
 ```
 
-With `flattenPaths`, the flattened relationships are included automatically and removed from `included`, as they are
-already in the attributes. `|` flattens several relationships at the same level, `?` makes one optional.
+With `flattenPaths`, the flattened relationships need no `include`: they are included automatically and removed from
+`included`, with their nested relationships, as they are already in the attributes. `|` flattens several relationships
+at the same level, `?` makes one optional (skipped if the resource has no such relationship), on any segment:
+`editor?.name`. A missing relationship that is not optional returns `400`.
 In Python, the value is `query.flatten`. Its former name `flatten` still works with a `DeprecationWarning`.
 
 ## Filtering
@@ -340,7 +342,7 @@ nested operators. Not supported yet: `count()`, `isType()` and filter scoping on
 
 | Status | When |
 | --- | --- |
-| `400` | invalid body, query or path parameter (with its `source`), unknown filter attribute, wrong `include` |
+| `400` | invalid body, query or path parameter (with its `source`), unknown filter attribute, wrong `include` or `flattenPaths` |
 | `404` | `query.one(None)`, `NotFoundError`, unknown route |
 | `406` | the `Accept` JSON:API media types all have unsupported parameters (`ext`...) |
 | `409` | `ResourceTypeError`: a body resource of another type in `from_resource` |

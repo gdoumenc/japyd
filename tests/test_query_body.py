@@ -287,6 +287,19 @@ class TestQuery:
         assert JsonApiQueryModel(include=[" same1 , same2,,"]).include == {"same1", "same2"}
         assert JsonApiQueryModel(include={" same1"}).include == {"same1"}
 
+    def test_include_str_and_repeated(self):
+        assert JsonApiQueryModel(include="same1,same2").include == {"same1", "same2"}
+        assert JsonApiQueryModel(include=["same1", "same2,same3"]).include == {"same1", "same2", "same3"}
+
+    @pytest.mark.parametrize("flatten", ["unknown", "same1.unknown"])
+    def test_wrong_flatten(self, flatten):
+        content = ContentObject(id="1", same1=ContentObject.SameObject(id="1"), same2=ContentObject.SameObject(id="2"))
+        query = JsonApiQueryModel(flatten=flatten)
+        with pytest.raises(BadRequestError, match="Wrong flattenPaths parameter"):
+            query.one(content)
+        with pytest.raises(BadRequestError, match="Wrong flattenPaths parameter"):
+            query.paginate([content])
+
     def test_flatten_include_paths(self):
         query = JsonApiQueryModel(include=["tenant"], flatten="order.lines.product|product_page?,customer?")
         assert query.include == {

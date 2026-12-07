@@ -77,7 +77,7 @@ class TestFlatten:
         assert isinstance(product1, dict)
         assert product1["type"] == "eshop.catalog.product"
         assert product1["id"] == "3970"
-        assert product1["reference"] == "Produit livré"
+        assert product1["reference"] == "Delivered product"
         line2 = lines[1]
         assert "product" in line2
         product2 = line2["product"]
@@ -92,7 +92,7 @@ class TestFlatten:
         assert "product" in line1
         product1 = line1["product"]
         assert isinstance(product1, dict)
-        assert product1["reference"] == "Produit livré"
+        assert product1["reference"] == "Delivered product"
         page1 = line1["product_page"]
         assert isinstance(page1, dict)
         assert page1["slug"] == "mon_produit"

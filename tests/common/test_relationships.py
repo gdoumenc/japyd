@@ -60,3 +60,51 @@ class TestFlattenParameter:
         response = client.get("/books/3?flatten=author&flattenPaths=author")
         assert response.status_code == 400
         assert "use only flattenPaths" in response.json["errors"][0]["detail"]
+
+    def test_flatten_without_include(self, client):
+        # The flattened relationship needs no include, and is not repeated in included
+        response = client.get("/books/3?flattenPaths=author")
+        assert response.status_code == 200
+        assert response.json["data"]["attributes"]["author"]["name"] == "Frank Herbert"
+        assert "included" not in response.json
+
+    def test_flatten_removed_from_included(self, client):
+        response = client.get("/books/3?flattenPaths=author&include=author")
+        assert response.status_code == 200
+        assert response.json["data"]["attributes"]["author"]["name"] == "Frank Herbert"
+        assert "included" not in response.json
+
+    def test_flatten_nested(self, client):
+        response = client.get("/orders/4?flattenPaths=customer.products&include=products")
+        assert response.status_code == 200
+        data = response.json["data"]
+        assert data["attributes"]["customer"]["products"] == [{"type": "product", "id": "2", "price": 50.0}]
+        assert "customer" not in data["relationships"]
+        assert data["relationships"]["products"]["data"] == [{"type": "product", "id": "1"}]
+        # Only the included resources not flattened: neither the customer nor its products
+        assert [(i["type"], i["id"]) for i in response.json["included"]] == [("product", "1")]
+
+    def test_flatten_include_nested_flattened(self, client):
+        # An include under a flattened relationship is merged in the attributes, not included
+        response = client.get("/orders/4?flattenPaths=customer&include=customer.products")
+        assert response.status_code == 200
+        assert response.json["data"]["attributes"]["customer"] == {"type": "customer", "id": "123"}
+        assert "included" not in response.json
+
+    def test_flatten_optional(self, client):
+        response = client.get("/books/3?flattenPaths=editor?.name,author")
+        assert response.status_code == 200
+        attributes = response.json["data"]["attributes"]
+        assert "editor" not in attributes
+        assert attributes["author"]["name"] == "Frank Herbert"
+
+    @pytest.mark.parametrize("flatten", ["editor", "author.unknown", "title"])
+    def test_wrong_flatten(self, client, flatten):
+        response = client.get(f"/books/3?flattenPaths={flatten}")
+        assert response.status_code == 400
+        assert "Wrong flattenPaths parameter" in response.json["errors"][0]["detail"]
+
+
+@pytest.mark.parametrize("url", ["/query?include=author,comments", "/query?include=author&include=comments"])
+def test_include_list(client, url):
+    assert client.get(url).json["include"] == ["author", "comments"]

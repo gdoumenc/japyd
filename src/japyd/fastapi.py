@@ -27,8 +27,8 @@ except ImportError as e:  # pragma: no cover
 
 from .context import reset_query_args, set_query_args
 from .dotnet import JsonApiQueryModel
-from .errors import ConflictError, JsonApiError, ServerError, validation_errors
-from .jsonapi import JSONAPI_CONTENT_TYPE, Error, ResourceTypeError, TopLevel, http_error_parts
+from .errors import ConflictError, JsonApiError, ServerError, http_error_parts, validation_errors
+from .jsonapi import JSONAPI_CONTENT_TYPE, ResourceTypeError, TopLevel
 from .media_type import check_media_types, wants_jsonapi
 
 __all__ = [
@@ -190,12 +190,8 @@ class JsonApiMiddleware:
             if started or _has_exception_handler(scope):
                 raise
             logger.exception("Exception on %s [%s]", request.url.path, request.method)
-            if self.expose_errors():
-                error = Error(id="500", status="500", title=type(e).__name__, detail=str(e))
-                toplevel = TopLevel(errors=[error])
-            else:
-                toplevel = ServerError().to_toplevel()
-            await _error_response(toplevel, HTTPStatus.INTERNAL_SERVER_ERROR)(scope, receive, send)
+            error = ServerError(str(e), title=type(e).__name__) if self.expose_errors() else ServerError()
+            await _error_response(error.to_toplevel(), error.status)(scope, receive, send)
         finally:
             reset_query_args(token)
 
@@ -254,10 +250,11 @@ async def _handle_resource_type_error(_request: Request, exc: Exception) -> Resp
 async def _handle_http_exception(_request: Request, exc: Exception) -> Response:
     assert isinstance(exc, StarletteHTTPException)
     status, title, detail = http_error_parts(exc)
-    error = Error(id=str(status), status=str(status), title=title, detail=detail)
     if status in (HTTPStatus.NO_CONTENT, HTTPStatus.NOT_MODIFIED):
+        # A response without body
         return Response(status_code=status, headers=exc.headers)
-    return _error_response(TopLevel(errors=[error]), status, exc.headers)
+    error = JsonApiError(detail, status=status, title=title)
+    return _error_response(error.to_toplevel(), status, exc.headers)
 
 
 async def _handle_validation_error(_request: Request, exc: Exception) -> Response:

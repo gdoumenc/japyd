@@ -63,7 +63,7 @@
         {
             "type": "eshop.catalog.product",
             "id": "3970",
-            "attributes": {"reference": "Produit livré", "product_type": null},
+            "attributes": {"reference": "Delivered product", "product_type": null},
             "relationships": {},
             "links": null,
             "meta": null

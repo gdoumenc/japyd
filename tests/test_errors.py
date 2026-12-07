@@ -10,7 +10,7 @@ from japyd import (
     UnprocessableEntityError,
 )
 from japyd.errors import validation_errors
-from japyd.jsonapi import http_error_parts, status_phrase
+from japyd.errors import http_error_parts, status_phrase
 from japyd.media_type import accepted_jsonapi_parameters, check_media_types, parse_media_type, wants_jsonapi
 
 JSONAPI = "application/vnd.api+json"
